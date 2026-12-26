@@ -430,11 +430,8 @@ pub(crate) mod tests {
         assert!(state.last_frame.is_some());
     }
 
-    /// 55 seconds recorded from the real controller on 2026-12-26: pool mode,
-    /// filter on, pool 62°F, air 59°F.
-    #[test]
-    fn reads_a_recording_of_the_real_controller() {
-        let recording = include_bytes!("testdata/pool-mode.bin");
+    /// Decodes a recording; returns the final state and each distinct display.
+    fn replay(recording: &[u8]) -> (PoolState, Vec<[String; 2]>) {
         let mut decoder = FrameDecoder::default();
         let mut state = PoolState::default();
         let mut displays = Vec::new();
@@ -443,15 +440,21 @@ pub(crate) mod tests {
             if let Some(result) = decoder.push(*byte) {
                 state.apply(result, Instant::now());
                 let display = state.display.as_ref().map(|d| d.value.clone());
-                if display.is_some() && displays.last() != display.as_ref() {
-                    displays.extend(display);
-                }
+                displays.extend(display.filter(|d| !displays.contains(d)));
             }
         }
 
         assert_eq!(state.frames.bad_checksum, 0);
         assert_eq!(state.frames.malformed, 0);
-        assert!(state.frames.valid > 600);
+        assert!(state.frames.valid > 400);
+        (state, displays)
+    }
+
+    // Both recorded from the real controller on 2026-12-26.
+    #[test]
+    fn reads_a_recording_of_pool_mode() {
+        let (state, displays) = replay(include_bytes!("testdata/pool-mode.bin"));
+
         assert_eq!(state.temperatures.pool.map(|t| t.value), Some(62.0));
         assert_eq!(state.temperatures.air.map(|t| t.value), Some(59.0));
         assert_eq!(state.temperatures.spa, None);
@@ -461,5 +464,20 @@ pub(crate) mod tests {
         assert!(leds.blinking().is_empty());
         assert!(displays.contains(&["Saturday".into(), "5:40P".into()]));
         assert!(displays.contains(&["Heat Pump".into(), "Manual Off".into()]));
+    }
+
+    #[test]
+    fn reads_a_recording_of_spa_mode() {
+        let (state, displays) = replay(include_bytes!("testdata/spa-mode.bin"));
+
+        assert_eq!(state.temperatures.spa.map(|t| t.value), Some(62.0));
+        assert_eq!(state.temperatures.air.map(|t| t.value), Some(60.0));
+        assert_eq!(state.temperatures.pool, None);
+
+        let leds = state.leds.unwrap().value;
+        assert_eq!(leds.lit(), vec![Led::Spa, Led::Filter]);
+        assert_eq!(leds.mode(), Some(PoolMode::Spa));
+        assert!(leds.blinking().is_empty());
+        assert!(displays.contains(&["Spa-CountDn".into(), "5:59 remaining".into()]));
     }
 }

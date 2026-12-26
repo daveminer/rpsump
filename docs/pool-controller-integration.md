@@ -131,6 +131,10 @@ seconds. The display cycles about every 16 seconds through the clock, pool tempe
 temperature and "Heat Pump / Manual Off". A few other types (`04 07`, `04 a0`, `04 ae`,
 `00 04`) appear rarely; we don't know them and ignore them.
 
+Spa mode, recorded the same day, reads just as cleanly: Spa and Filter LEDs, `Spa Temp`, and a
+"Spa-CountDn" page. The countdown starts at about 6 hours. We expect the controller to return
+to pool mode when it ends **[confirm]**; the thermostat would then use the pool target.
+
 **We send keys as a remote panel (`00 03`), not a local one (`00 02`).** Service mode is how
 a technician locks out remote keypads while working. The Python library sends `00 02`, the
 main unit's own panel, which may bypass that lockout. As a second layer, we refuse to
@@ -420,7 +424,7 @@ The thermostat needs only phases 1 and 2 (temperature, mode and Filter status), 
 come before phases 3 and 4 if heating matters more than switching. The heat decision
 does no I/O and is told the time, so every condition above has its own unit test. The age
 limits leave plenty of room: the panel repeats its LEDs every 2 seconds and temperatures
-every 16. Spa mode has not been recorded yet.
+every 16 to 20.
 
 ## Open questions
 
