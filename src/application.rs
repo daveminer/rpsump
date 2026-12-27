@@ -13,10 +13,10 @@ use tokio::sync::Mutex;
 use crate::config::Settings;
 use crate::controllers::{
     auth::auth_routes, garden::garden_routes, heater::heater, info::info,
-    pool_pump::pool_pump, sump_event::sump_event,
+    pool_pump::pool_pump, pool_status::pool_status, sump_event::sump_event,
 };
 
-use crate::hydro::{gpio::Gpio, Hydro};
+use crate::hydro::{gpio::Gpio, pool_controller::PoolController, Hydro};
 use crate::repository::Repo;
 
 lazy_static! {
@@ -40,6 +40,8 @@ impl Application {
             .expect("Could not create hydro object");
 
         let hydro_data = Data::new(Mutex::new(hydro));
+        let pool_controller_data =
+            Data::new(PoolController::start(&settings.hydro.pool_controller));
         let repo_data = Data::new(repo);
         let settings_data = Data::new(settings.clone());
         let session_key = cookie::Key::generate();
@@ -82,6 +84,7 @@ impl Application {
                 .service(heater)
                 .service(info)
                 .service(pool_pump)
+                .service(pool_status)
                 .service(sump_event)
                 .service(web::scope("/auth").configure(auth_routes))
                 .service(web::scope("/garden").configure(garden_routes))
@@ -94,6 +97,7 @@ impl Application {
                 .app_data(settings_data.clone())
                 .app_data(repo_data.clone())
                 .app_data(hydro_data.clone())
+                .app_data(pool_controller_data.clone())
         })
         .listen(tcp_listener)
         .unwrap_or_else(|_| panic!("Could not listen on port {}", port))

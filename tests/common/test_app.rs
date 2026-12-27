@@ -189,6 +189,17 @@ impl TestApp {
             .unwrap()
     }
 
+    pub async fn get_pool_status(&self, token: String) -> reqwest::Response {
+        let (header_name, header_value) = create_auth_header(&token);
+
+        self.api_client
+            .get(&format!("{}/pool/status", &self.address))
+            .header(header_name, header_value)
+            .send()
+            .await
+            .unwrap()
+    }
+
     pub async fn get_sump_event(&self, token: String) -> reqwest::Response {
         let (header_name, header_value) = create_auth_header(&token);
 
@@ -367,6 +378,11 @@ impl TestApp {
 }
 
 pub async fn spawn_app(gpio: &dyn Gpio) -> TestApp {
+    spawn_app_with(gpio, |_| {}).await
+}
+
+/// Like `spawn_app`, with a chance to change the settings first.
+pub async fn spawn_app_with(gpio: &dyn Gpio, configure: impl FnOnce(&mut Settings)) -> TestApp {
     // TODO: move this to a settings input
     env::set_var("RPSUMP_TEST", "true");
 
@@ -375,6 +391,7 @@ pub async fn spawn_app(gpio: &dyn Gpio) -> TestApp {
     settings.database_path = "".into();
     settings.server.port = 0;
     settings.mailer.server_url = email_server.uri();
+    configure(&mut settings);
 
     let (test_repo, temp_dir) = migrated_pathbuf().await;
 

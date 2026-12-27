@@ -20,10 +20,12 @@ pub mod debounce;
 pub mod garden;
 pub mod gpio;
 pub mod heater;
+pub mod pool_controller;
 pub mod pool_pump;
 pub mod sensor;
 pub mod signal;
 mod sump;
+pub mod thermostat;
 pub mod weather;
 
 // Re-exports so siblings can reference `crate::hydro::Control` / `crate::hydro::Level`

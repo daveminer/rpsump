@@ -29,6 +29,7 @@ pub struct HeaterConfig {
 pub struct HydroConfig {
     pub garden: GardenConfig,
     pub heater: HeaterConfig,
+    pub pool_controller: PoolControllerConfig,
     pub pool_pump: PoolPumpConfig,
     pub sump: SumpConfig,
     pub weather: WeatherConfig,
@@ -47,6 +48,14 @@ pub struct MailerConfig {
     pub auth_token: String,
     pub error_contact: String,
     pub server_url: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct PoolControllerConfig {
+    pub enabled: bool,
+    pub port: Option<String>,
+    /// How long the bus may be silent before its state counts as out of date.
+    pub stale_secs: u64,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -117,6 +126,7 @@ impl Settings {
                         .parse()
                         .expect("HEATER_CONTROL_PIN must be a number."),
                 },
+                pool_controller: Self::pool_controller_config(),
                 pool_pump: PoolPumpConfig {
                     low_pin: load_system_var("POOL_PUMP_LOW_PIN")
                         .parse()
@@ -189,6 +199,24 @@ impl Settings {
             process_frequency_sec,
             max_seconds_runtime,
         })
+    }
+
+    /// Every value is optional, and a bad one falls back to its default instead
+    /// of panicking: a typo here must not take the sump down with it.
+    fn pool_controller_config() -> PoolControllerConfig {
+        PoolControllerConfig {
+            enabled: env::var("POOL_CONTROLLER_ENABLED")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(false),
+            port: env::var("POOL_CONTROLLER_PORT")
+                .ok()
+                .filter(|port| !port.is_empty()),
+            stale_secs: env::var("POOL_CONTROLLER_STALE_SECS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(10),
+        }
     }
 
     fn weather_config() -> WeatherConfig {
