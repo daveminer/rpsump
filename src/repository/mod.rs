@@ -14,6 +14,7 @@ use models::{
         CreateGardenScheduleParams, GardenSchedule, UpdateGardenScheduleParams,
     },
     invite::Invite,
+    pool_sample::PoolSample,
     sump_event::SumpEvent,
     user::User,
     user_event::{EventType, UserEvent},
@@ -54,6 +55,7 @@ pub trait Repository: Send + Sync + 'static {
         duration_secs: i32,
     ) -> Result<Option<GardenEvent>, Error>;
     async fn create_password_reset(&self, user: User) -> Result<Token, Error>;
+    async fn create_pool_sample(&self, sample: PoolSample) -> Result<(), Error>;
     async fn create_refresh_token(&self, token: &Token) -> Result<(), Error>;
     async fn create_sump_event(&self, info: String, kind: String) -> Result<(), Error>;
     async fn create_user(
@@ -87,7 +89,15 @@ pub trait Repository: Send + Sync + 'static {
     async fn garden_schedules(&self) -> Result<Vec<GardenSchedule>, Error>;
     async fn invite_by_token(&self, token: String) -> Result<Option<Invite>, Error>;
     async fn next_queued_garden_event(&self) -> Result<Option<GardenEvent>, Error>;
+    async fn delete_pool_samples_before(&self, before: NaiveDateTime) -> Result<usize, Error>;
     async fn pool(&self) -> Result<Pool<ConnectionManager<SqliteConnection>>, Error>;
+    /// Samples from `from` until now, oldest first.
+    async fn pool_samples_since(&self, from: NaiveDateTime) -> Result<Vec<PoolSample>, Error>;
+    /// Only those taken while heating the spa, with a known temperature.
+    async fn spa_heating_samples_since(
+        &self,
+        from: NaiveDateTime,
+    ) -> Result<Vec<PoolSample>, Error>;
     async fn queue_due_garden_events(
         &self,
         now: NaiveDateTime,

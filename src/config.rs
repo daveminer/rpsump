@@ -2,7 +2,7 @@ use dotenv::dotenv;
 use serde::Deserialize;
 use std::env;
 
-use crate::hydro::weather::WeatherConfig;
+use crate::hydro::{pool_pump::PoolPumpSpeed, thermostat::ABSOLUTE_MAX_F, weather::WeatherConfig};
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct Settings {
@@ -32,6 +32,7 @@ pub struct HydroConfig {
     pub pool_controller: PoolControllerConfig,
     pub pool_pump: PoolPumpConfig,
     pub sump: SumpConfig,
+    pub thermostat: ThermostatSettings,
     pub weather: WeatherConfig,
 }
 
@@ -58,6 +59,20 @@ pub struct PoolControllerConfig {
     pub read_only: bool,
     /// How long the bus may be silent before its state counts as out of date.
     pub stale_secs: u64,
+    /// Whether to email about trouble, as well as showing it in the app.
+    pub email_alerts: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct ThermostatSettings {
+    pub enabled: bool,
+    /// Log decisions without switching the heater. The default.
+    pub dry_run: bool,
+    /// Speeds that give the heater enough flow. Empty means never heat.
+    pub speeds: Vec<PoolPumpSpeed>,
+    pub max_pool_f: f32,
+    pub max_spa_f: f32,
+    pub min_air_f: f32,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -144,6 +159,7 @@ impl Settings {
                         .expect("POOL_PUMP_MAX_PIN must be a number."),
                 },
                 sump: Self::sump_config().expect("Could not load sump config."),
+                thermostat: thermostat_settings(|name| env::var(name).ok()),
                 weather: Self::weather_config(),
             },
             jwt_secret,
@@ -222,6 +238,10 @@ impl Settings {
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(10),
+            email_alerts: env::var("POOL_ALERT_EMAILS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(true),
         }
     }
 
@@ -314,6 +334,64 @@ impl Default for Settings {
     }
 }
 
+/// Never panics, for the sake of the sump. But a bad value turns the thermostat
+/// off instead of using the default, which may be hotter than what was meant.
+fn thermostat_settings(var: impl Fn(&str) -> Option<String>) -> ThermostatSettings {
+    let off = ThermostatSettings {
+        enabled: false,
+        dry_run: true,
+        speeds: vec![],
+        max_pool_f: 90.0,
+        max_spa_f: ABSOLUTE_MAX_F,
+        min_air_f: 50.0,
+    };
+
+    parse_thermostat_settings(&off, var).unwrap_or_else(|name| {
+        // The log isn't running yet.
+        eprintln!("{name} is not valid. The thermostat stays off.");
+        off
+    })
+}
+
+/// The error is the name of the bad variable.
+fn parse_thermostat_settings(
+    defaults: &ThermostatSettings,
+    var: impl Fn(&str) -> Option<String>,
+) -> Result<ThermostatSettings, &'static str> {
+    let flag = |name, default| match var(name) {
+        Some(value) => value.trim().parse::<bool>().map_err(|_| name),
+        None => Ok(default),
+    };
+    let degrees = |name, default| match var(name) {
+        Some(value) => match value.trim().parse::<f32>() {
+            Ok(value) if value.is_finite() => Ok(value),
+            _ => Err(name),
+        },
+        None => Ok(default),
+    };
+    let speeds = var("THERMOSTAT_SPEEDS").unwrap_or_default();
+
+    Ok(ThermostatSettings {
+        enabled: flag("THERMOSTAT_ENABLED", defaults.enabled)?,
+        dry_run: flag("THERMOSTAT_DRY_RUN", defaults.dry_run)?,
+        speeds: speeds
+            .split(',')
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(|name| match name {
+                "low" => Ok(PoolPumpSpeed::Low),
+                "med" => Ok(PoolPumpSpeed::Med),
+                "high" => Ok(PoolPumpSpeed::High),
+                "max" => Ok(PoolPumpSpeed::Max),
+                _ => Err("THERMOSTAT_SPEEDS"),
+            })
+            .collect::<Result<_, _>>()?,
+        max_pool_f: degrees("THERMOSTAT_MAX_POOL_F", defaults.max_pool_f)?,
+        max_spa_f: degrees("THERMOSTAT_MAX_SPA_F", defaults.max_spa_f)?,
+        min_air_f: degrees("THERMOSTAT_MIN_AIR_F", defaults.min_air_f)?,
+    })
+}
+
 /// Splits the comma-separated origin list, dropping blanks and any trailing
 /// slash so `https://app.example.com/` matches the `Origin` header, which
 /// never carries one.
@@ -340,7 +418,44 @@ fn set_application_environment() {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_allowed_origins;
+    use super::{parse_allowed_origins, thermostat_settings, PoolPumpSpeed};
+
+    #[test]
+    fn the_thermostat_is_off_and_dry_by_default() {
+        let settings = thermostat_settings(|_| None);
+        assert!(!settings.enabled && settings.dry_run && settings.speeds.is_empty());
+    }
+
+    #[test]
+    fn reads_thermostat_settings() {
+        let settings = thermostat_settings(|name| match name {
+            "THERMOSTAT_ENABLED" => Some("true".into()),
+            "THERMOSTAT_DRY_RUN" => Some("false".into()),
+            "THERMOSTAT_SPEEDS" => Some("low, max".into()),
+            "THERMOSTAT_MAX_SPA_F" => Some("101".into()),
+            _ => None,
+        });
+        assert!(settings.enabled && !settings.dry_run);
+        assert_eq!(settings.speeds, [PoolPumpSpeed::Low, PoolPumpSpeed::Max]);
+        assert_eq!(settings.max_spa_f, 101.0);
+    }
+
+    #[test]
+    fn a_bad_thermostat_setting_keeps_it_off() {
+        for (bad, value) in [
+            ("THERMOSTAT_MAX_SPA_F", "1O1"),
+            ("THERMOSTAT_MAX_POOL_F", "NaN"),
+            ("THERMOSTAT_SPEEDS", "low,fast"),
+            ("THERMOSTAT_DRY_RUN", "yes"),
+        ] {
+            let settings = thermostat_settings(|name| match name {
+                "THERMOSTAT_ENABLED" => Some("true".into()),
+                _ if name == bad => Some(value.into()),
+                _ => None,
+            });
+            assert!(!settings.enabled, "{bad}");
+        }
+    }
 
     #[test]
     fn splits_and_normalizes_origins() {

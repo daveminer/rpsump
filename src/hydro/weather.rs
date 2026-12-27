@@ -108,6 +108,8 @@ struct CachedReading {
     past_mm: f32,
     forecast_mm: f32,
     current_mm: f32,
+    /// The lowest temperature from now to the end of the forecast.
+    low_f: Option<f32>,
 }
 
 #[derive(Clone)]
@@ -125,6 +127,8 @@ struct OpenMeteoResponse {
 #[derive(Deserialize)]
 struct OpenMeteoHourly {
     precipitation: Vec<f32>,
+    #[serde(default)]
+    temperature_2m: Vec<Option<f32>>,
 }
 
 impl WeatherClient {
@@ -161,6 +165,21 @@ impl WeatherClient {
         }
     }
 
+    /// The lowest temperature forecast, from this hour on. `None` when weather
+    /// is disabled or unavailable.
+    pub async fn forecast_low_f(&self) -> Option<f32> {
+        if !self.cfg.enabled {
+            return None;
+        }
+        match self.reading().await {
+            Ok(reading) => reading.low_f,
+            Err(e) => {
+                tracing::warn!("weather lookup failed, no freeze forecast: {e}");
+                None
+            }
+        }
+    }
+
     async fn reading(&self) -> Result<CachedReading, Error> {
         let ttl = Duration::seconds(self.cfg.cache_ttl_secs as i64);
         if let Some(r) = self.cache.read().await.clone() {
@@ -177,7 +196,8 @@ impl WeatherClient {
         let url = format!(
             "https://api.open-meteo.com/v1/forecast\
              ?latitude={lat}&longitude={lon}\
-             &hourly=precipitation\
+             &hourly=precipitation,temperature_2m\
+             &temperature_unit=fahrenheit\
              &past_hours={past}&forecast_hours={fwd}\
              &timezone=UTC",
             lat = self.cfg.latitude,
@@ -206,11 +226,21 @@ impl WeatherClient {
         let current_mm: f32 = values[past_n];
         let forecast_mm: f32 = values[past_n + 1..].iter().sum();
 
+        let low_f = resp
+            .hourly
+            .temperature_2m
+            .iter()
+            .skip(past_n)
+            .flatten()
+            .copied()
+            .reduce(f32::min);
+
         Ok(CachedReading {
             fetched_at: Utc::now(),
             past_mm,
             forecast_mm,
             current_mm,
+            low_f,
         })
     }
 }

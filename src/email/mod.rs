@@ -51,6 +51,15 @@ pub async fn send_invite(
     sendinblue::send_invite(invitee_email, inviter_email, token, app_url, mailer).await
 }
 
+#[tracing::instrument(name = "Send pool alert", skip(mailer, message))]
+pub async fn send_pool_alert(
+    mailer: &MailerConfig,
+    subject: &str,
+    message: &str,
+) -> Result<(), anyhow::Error> {
+    sendinblue::send_pool_alert(mailer, subject, message).await
+}
+
 #[tracing::instrument(name = "Send error notification", skip(mailer))]
 pub async fn send_error_notification(
     mailer: &MailerConfig,

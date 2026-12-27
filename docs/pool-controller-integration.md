@@ -4,8 +4,9 @@
 > the expected protocol. Phase 2 decodes a recording of it correctly but has not run on the
 > Pi. Phases 3 and 4 (the light, pool/spa switching) are written and tested against a
 > simulated controller, but have never pressed a real button; they are off unless
-> `POOL_CONTROLLER_READ_ONLY=false`. The thermostat's decision logic is written but not
-> connected to the heater relay.**
+> `POOL_CONTROLLER_READ_ONLY=false`. The thermostat, "spa ready by", alerts, history, lights,
+> blower and virtual remote are written and tested the same way. The thermostat is off by
+> default, and when enabled it only logs until `THERMOSTAT_DRY_RUN=false`.**
 > Updated 2026-12-27 from photos of the main unit and the Pi's box. Items marked
 > **[confirm]** need a photo or an answer before the step that depends on them.
 
@@ -181,12 +182,17 @@ src/hydro/pool_controller/
   frame.rs    byte stream <-> frames; pure, no I/O
   state.rs    LED bits and display text -> PoolState; pure
   link.rs     SerialLink trait and its rppal::uart::Uart version
-  keys.rs     the three keys we may press, and their frames
+  keys.rs     the keys we may press, and their frames
   bus.rs      thread: read and publish state, send a key after a keep-alive
   status.rs   the GET /pool/status response
-  control.rs  light and pool/spa switching
+    control.rs  lights, blower, filter, menu keys and pool/spa switching
   mode_watch.rs  heater off after any mode change; filter back on after the spa limit
-src/hydro/thermostat.rs   heat decision, no I/O; the task that applies it is not written
+src/hydro/thermostat.rs    heat decision, no I/O
+src/hydro/pool_heat.rs     holds the targets; applies the decisions to the relay
+src/hydro/pool_ready.rs    "spa ready by"
+src/hydro/pool_history.rs  a sample a minute; chart data; the spa's heating rate
+src/hydro/pool_alerts.rs   alerts and freeze watch
+src/hydro/pool_system.rs   starts all of these
 ```
 
 - **No new dependency.** `rppal`, already in use, supports USB serial ports through
@@ -213,10 +219,15 @@ src/hydro/thermostat.rs   heat decision, no I/O; the task that applies it is not
 | `POOL_CONTROLLER_PORT` | none | Use a stable `/dev/serial/by-id/...` path |
 | `POOL_CONTROLLER_READ_ONLY` | `true` | Listen, but never transmit. Only `false` turns on the controls |
 | `POOL_CONTROLLER_STALE_SECS` | `10` | Bus silence before state counts as stale |
+| `POOL_ALERT_EMAILS` | `true` | Email alerts to `MAILER_ERROR_CONTACT`. They always show in the app |
 | `THERMOSTAT_ENABLED` | `false` | Off means `/heater` works exactly as today |
+| `THERMOSTAT_DRY_RUN` | `true` | Log decisions and leave the relay to `/heater`. Only `false` lets the thermostat heat |
 | `THERMOSTAT_SPEEDS` | none | Pump speeds that give the heater enough flow; none listed means no heating. Here: `low,med,max`, adding `high` once its fault is fixed |
 | `THERMOSTAT_MAX_POOL_F` / `_MAX_SPA_F` | `90` / `104` | Highest target accepted. Until the heater's `StoP` is raised, a spa target above 102 °F stops at about 102 °F |
 | `THERMOSTAT_MIN_AIR_F` | `50` | No heating below this air temperature |
+
+If any `THERMOSTAT_*` value can't be read, the thermostat stays off, because a default could be
+hotter than what was meant.
 
 The `rpsump` service user also needs access to the port, usually through the `dialout`
 group.
@@ -227,10 +238,16 @@ group.
 |---|---|
 | `GET /pool/status` | Mode, temperatures with age, LEDs, display text, bus health. Mode and LEDs are `null` when the bus is stale. `canControl` says whether the routes below work; `spaMinutesLeft` is the time until the spa's limit; `modeChange` follows a switch (`selecting`, `valvesTurning`, `restoringFilter`, `done`, `failed`) |
 | `POST /pool/mode` | `{"mode": "pool" \| "spa"}`; `202` when started, `200` if already there. Spillover isn't offered: it is not enabled here, and looking for a missing mode would cycle the valves |
-| `POST /pool/light` | `{"on": true}`; `200` once the LED confirms it. Also our first transmit test |
-| `POST /pool/heat` | `{"enabled": true, "pool_f": 84, "spa_f": 100}`; `400` if a target is over its limit |
+| `POST /pool/equipment` | `{"name": "spaLight" \| "poolLight" \| "blower" \| "filter", "on": true}`; `200` once the LED confirms it. `spaLight` is our first transmit test |
+| `POST /pool/key` | `{"key": "menu" \| "left" \| "right" \| "plus" \| "minus"}`; `200` once sent. Never repeated automatically: only the display shows whether it worked. `plus` and `minus` are refused in the Configuration menu |
+| `POST /pool/heat` | `{"enabled": true, "poolF": 84, "spaF": 100}`; `400` if a target is over its limit |
+| `POST /pool/ready`, `DELETE /pool/ready` | `{"at": "2027-01-01T00:00:00Z", "spaF": 101}`; plans a warm spa, or cancels it |
+| `GET /pool/history?hours=24` | Up to 240 points of temperatures, mode, and heater and pump use; at most 31 days |
 
-Both `POST /pool/mode` and `/pool/light` return `409` when the change isn't possible now
+`/pool/status` also has `alerts`, `heat` (targets, and why heating is off), `canPlan` and
+`ready`.
+
+`POST /pool/mode`, `/pool/equipment` and `/pool/key` return `409` when the change isn't possible now
 (read-only, another change running, Service mode, valves still turning) and `503` when the
 controller doesn't answer.
 
@@ -280,7 +297,7 @@ the filter off, nothing here reacts to it. Watch one countdown finish to be sure
 
 Steps 1 to 6 are built. If the mode changes elsewhere, Service mode starts, or contact is
 lost, the switch stops without pressing anything more and says so; the filter may then be
-off. Step 7 comes with the thermostat.
+off. Step 7 is the thermostat's flow rule.
 
 Phase 4 confirms step 3 by watching that the pump stops before the valves move.
 
@@ -301,8 +318,7 @@ can only be changed by stepping through menus.
 
 ### When it heats
 
-None of the `THERMOSTAT_*` settings above are read yet; they arrive with the task that
-drives the relay.
+`pool_heat` applies the decision every 5 seconds. If that task ever stops, the relay opens.
 
 The relay closes when the water is 1 °F or more below the target, and opens at the target.
 In between, it stays as it is. It may be closed only while **all** of these are true:
@@ -426,9 +442,38 @@ before the old one drops, to avoid a moment of "off". The code does the reverse:
 `turn_off_all` runs first. Whether the pump notices so short a gap is untested, but it
 could stop and then run its priming cycle. Fix the order to match the comment.
 
-## More we can add
+## Extras
 
-In the order I'd build them:
+1 to 5 and 7 are built (2026-12-27), but have not run on the Pi.
+
+**"Spa ready by"** needs `POOL_CONTROLLER_READ_ONLY=false` and `THERMOSTAT_DRY_RUN=false`. It
+selects the first of `THERMOSTAT_SPEEDS` if the pump is too slow, switches to spa, turns the
+filter on and sets the target.
+
+- The start time uses the median rate of the last 5 heating sessions of 20 minutes or more, or
+  10 °F per hour before there are any, plus 15% and 10 minutes.
+- It starts at most 5 hours ahead, because spa mode ends after 6. If that is too short, the app
+  shows the later time.
+- When spa mode ends, heating goes back to how it was, so the pool isn't heated by accident.
+- If the switch fails 3 times it gives up and says so. A restart forgets the plan.
+
+**Alerts** are emailed once per occurrence, and again only if the problem returned after 10
+quiet minutes:
+
+| Alert | When | For at least |
+|---|---|---|
+| Check System | Its LED is lit | 1 minute |
+| Controller silent | No frames | 5 minutes |
+| No flow | Filter on, but the pump speed is off or `high` | 10 minutes |
+| Freezing | Air at 38 °F or less and no water moving | 5 minutes |
+| Freeze forecast | Forecast low of 34 °F or less, within `WEATHER_FORECAST_HOURS`, and no speed selected | 5 minutes |
+
+"No flow" is worked out from the two controls: nothing here measures flow. The freeze alerts
+only warn. Selecting a speed automatically is phase 5 and is **not built**.
+
+**History** keeps one row a minute for 400 days, about 50 MB.
+
+The original list:
 
 1. **Virtual remote.** Mirror the two-line display and LEDs in the web app, with buttons.
    Little extra work, and it avoids the spotty wireless remote.
@@ -456,8 +501,8 @@ In the order I'd build them:
 | 3 (built, not tried) | Transmit: pool light only | 50 of 50 commands end in the right state, with retries |
 | 4 (built, not tried) | Pool/spa switching, someone watching the valves | 10 clean round trips |
 | 5 | Pump coordination and freeze speed | Pump runs when Filter turns on by itself |
-| 6 | Thermostat, first logging its decisions without switching the relay | A day of sensible logged decisions; then each condition, and killing rpsump, shown to cut the heat |
-| 7 | Extras from the list above | Separate changes |
+| 6 (built, not tried) | Thermostat, first logging its decisions without switching the relay | A day of sensible logged decisions; then each condition, and killing rpsump, shown to cut the heat |
+| 7 (1 to 5 and 7 built, not tried) | Extras from the list above | Separate changes |
 
 **Before phase 3,** lower the adapter's delay to 1 ms, or most presses may be lost. As root, in
 `/etc/udev/rules.d/99-pool-controller.rules`, then replug the adapter:

@@ -1,6 +1,6 @@
 use anyhow::{anyhow, Error};
 use async_trait::async_trait;
-use chrono::{Datelike, NaiveDate, Utc, Weekday};
+use chrono::{Datelike, NaiveDate, NaiveDateTime, Utc, Weekday};
 
 use crate::auth::password::Password;
 use crate::auth::token::Token;
@@ -14,6 +14,7 @@ use crate::repository::models::{
         NewGardenSchedule, UpdateGardenScheduleParams,
     },
     invite::Invite,
+    pool_sample::PoolSample,
     sump_event::SumpEvent,
     user::User,
     user::UserFilter,
@@ -21,7 +22,7 @@ use crate::repository::models::{
 };
 use crate::repository::Repository;
 use crate::schema::{
-    garden_event, garden_schedule, invite, refresh_token, sump_event, user, user_event,
+    garden_event, garden_schedule, invite, pool_sample, refresh_token, sump_event, user, user_event,
 };
 use crate::schema::{
     garden_event::dsl as garden_event_dsl, garden_schedule::dsl as garden_schedule_dsl,
@@ -35,7 +36,9 @@ use diesel::OptionalExtension;
 use diesel::sql_types::{Bool, Nullable};
 use diesel::sqlite::SqliteConnection;
 use diesel::BoxableExpression;
-use diesel::{BoolExpressionMethods, Connection, ExpressionMethods, QueryDsl, RunQueryDsl};
+use diesel::{
+    BoolExpressionMethods, Connection, ExpressionMethods, QueryDsl, RunQueryDsl, SelectableHelper,
+};
 
 use super::models::refresh_token::RefreshToken as RefreshTokenModel;
 use super::models::user::UserUpdateFilter;
@@ -460,6 +463,79 @@ impl Repository for Implementation {
         .map_err(|e| anyhow!("Internal server error when creating refresh token: {e}"))?;
 
         Ok(())
+    }
+
+    async fn create_pool_sample(&self, sample: PoolSample) -> Result<(), Error> {
+        let mut conn = self
+            .pool
+            .get()
+            .map_err(|e| anyhow!("Database error: {:?}", e))?;
+
+        spawn_blocking_with_tracing(move || {
+            diesel::insert_into(pool_sample::table)
+                .values(&sample)
+                .execute(&mut conn)
+        })
+        .await??;
+
+        Ok(())
+    }
+
+    async fn delete_pool_samples_before(&self, before: NaiveDateTime) -> Result<usize, Error> {
+        let mut conn = self
+            .pool
+            .get()
+            .map_err(|e| anyhow!("Database error: {:?}", e))?;
+
+        let deleted = spawn_blocking_with_tracing(move || {
+            diesel::delete(pool_sample::table.filter(pool_sample::created_at.lt(before)))
+                .execute(&mut conn)
+        })
+        .await??;
+
+        Ok(deleted)
+    }
+
+    async fn pool_samples_since(&self, from: NaiveDateTime) -> Result<Vec<PoolSample>, Error> {
+        let mut conn = self
+            .pool
+            .get()
+            .map_err(|e| anyhow!("Database error: {:?}", e))?;
+
+        let samples = spawn_blocking_with_tracing(move || {
+            pool_sample::table
+                .filter(pool_sample::created_at.ge(from))
+                .order(pool_sample::created_at.asc())
+                .select(PoolSample::as_select())
+                .load(&mut conn)
+        })
+        .await??;
+
+        Ok(samples)
+    }
+
+    async fn spa_heating_samples_since(
+        &self,
+        from: NaiveDateTime,
+    ) -> Result<Vec<PoolSample>, Error> {
+        let mut conn = self
+            .pool
+            .get()
+            .map_err(|e| anyhow!("Database error: {:?}", e))?;
+
+        let samples = spawn_blocking_with_tracing(move || {
+            pool_sample::table
+                .filter(pool_sample::created_at.ge(from))
+                .filter(pool_sample::mode.eq("spa"))
+                .filter(pool_sample::heater_on.eq(true))
+                .filter(pool_sample::water_f.is_not_null())
+                .order(pool_sample::created_at.asc())
+                .select(PoolSample::as_select())
+                .load(&mut conn)
+        })
+        .await??;
+
+        Ok(samples)
     }
 
     async fn create_sump_event(&self, info: String, kind: String) -> Result<(), Error> {

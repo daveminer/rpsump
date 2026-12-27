@@ -135,6 +135,16 @@ pub enum PoolMode {
     Spillover,
 }
 
+impl PoolMode {
+    pub fn name(self) -> &'static str {
+        match self {
+            PoolMode::Pool => "pool",
+            PoolMode::Spa => "spa",
+            PoolMode::Spillover => "spillover",
+        }
+    }
+}
+
 /// A value and when it was received.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Reading<T> {
@@ -252,6 +262,16 @@ impl PoolState {
         let shown = self.spa_countdown.filter(|r| r.at >= since)?;
         let age = now.saturating_duration_since(shown.at);
         Some(shown.value.saturating_sub(age))
+    }
+
+    /// The LEDs, unless the bus or its LED frames have gone quiet.
+    pub fn current_leds(&self, stale_after: Duration, now: Instant) -> Option<Leds> {
+        let age = |at: Instant| now.saturating_duration_since(at);
+        let heard = self.last_frame.is_some_and(|at| age(at) <= stale_after);
+
+        self.leds
+            .filter(|leds| heard && age(leds.at) <= LEDS_MAX_AGE.max(stale_after))
+            .map(|leds| leds.value)
     }
 
     fn apply_display(&mut self, lines: [String; 2], now: Instant) {

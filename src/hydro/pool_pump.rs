@@ -26,6 +26,24 @@ pub enum PoolPumpSpeed {
     Max,
 }
 
+impl PoolPumpSpeed {
+    pub fn name(self) -> &'static str {
+        match self {
+            PoolPumpSpeed::Off => "off",
+            PoolPumpSpeed::Low => "low",
+            PoolPumpSpeed::Med => "med",
+            PoolPumpSpeed::High => "high",
+            PoolPumpSpeed::Max => "max",
+        }
+    }
+
+    /// `High` is left out because of a wiring or pump fault that makes it act
+    /// like "off". See "Known fault" in docs/pool-controller-integration.md.
+    pub fn moves_water(self) -> bool {
+        !matches!(self, PoolPumpSpeed::Off | PoolPumpSpeed::High)
+    }
+}
+
 impl PoolPump {
     pub fn new(config: &PoolPumpConfig, gpio: &dyn Gpio) -> Result<Self, Error> {
         let low = Control::new("low speed".into(), config.low_pin, gpio)?;
