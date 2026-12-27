@@ -56,7 +56,7 @@ async fn post(app: &TestApp, token: &str, control: &str, body: Value) -> u16 {
 
 const CONTROLS: [(&str, &str); 3] = [
     ("mode", r#"{"mode": "spa"}"#),
-    ("equipment", r#"{"name": "blower", "on": true}"#),
+    ("equipment", r#"{"name": "poolLight", "on": true}"#),
     ("key", r#"{"key": "menu"}"#),
 ];
 

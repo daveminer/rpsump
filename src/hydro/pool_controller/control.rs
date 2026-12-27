@@ -1,4 +1,4 @@
-//! Lights, blower, filter and pool/spa switching, by pressing keys and
+//! Lights, filter and pool/spa switching, by pressing keys and
 //! watching the panel's LEDs.
 //!
 //! Presses can be lost and every key is a toggle or a cycle, so the rule
@@ -27,12 +27,15 @@ use super::{
 /// Presses per change before giving up. Some are expected to be lost.
 const MAX_PRESSES: usize = 5;
 
+/// The same while someone waits for an answer: the web app hangs up after 15 s.
+const MAX_PRESSES_WHILE_WAITING: usize = 3;
+
 /// The controller asks for keys about every 100 ms.
 const SEND_WITHIN: Duration = Duration::from_secs(1);
 
 /// The real panel updates its LEDs within 0.1 s of a press that registers.
 /// This also allows for two of its regular updates, 2 s apart.
-const CONFIRM_WITHIN: Duration = Duration::from_secs(5);
+const CONFIRM_WITHIN: Duration = Duration::from_millis(4500);
 
 /// How long the controller holds the filter off while the valves turn, unless
 /// its display says longer ("Filter Off 35sec", recorded 2026-12-26).
@@ -63,22 +66,20 @@ impl From<TargetMode> for PoolMode {
 }
 
 /// Things with an on/off key and an LED. The names are what is wired up here;
-/// the keys are labelled Lights, Aux1, Aux2 and Filter.
+/// the keys are labelled Lights, Aux1 and Filter.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Equipment {
     SpaLight,
     PoolLight,
-    Blower,
     Filter,
 }
 
 impl Equipment {
     fn key_and_led(self) -> (Key, Led) {
         match self {
-            Equipment::SpaLight => (Key::Lights, Led::Lights),
-            Equipment::PoolLight => (Key::Aux1, Led::Aux1),
-            Equipment::Blower => (Key::Aux2, Led::Aux2),
+            Equipment::SpaLight => (Key::Aux1, Led::Aux1),
+            Equipment::PoolLight => (Key::Lights, Led::Lights),
             Equipment::Filter => (Key::Filter, Led::Filter),
         }
     }
@@ -209,7 +210,9 @@ impl Controls {
                 (Equipment::Filter, false) => Some(controls.heater.hold_off().await),
                 _ => None,
             };
-            controls.press_until(key, led, on).await
+            controls
+                .press_until(key, led, on, MAX_PRESSES_WHILE_WAITING)
+                .await
         });
 
         task.await.unwrap_or_else(|e| {
@@ -297,7 +300,8 @@ impl Controls {
     async fn turn_filter_on(&self, target: TargetMode) -> Result<(), ControlError> {
         self.set_step(target, Step::RestoringFilter, None);
 
-        match self.press_until(Key::Filter, Led::Filter, true).await {
+        let pressed = self.press_until(Key::Filter, Led::Filter, true, MAX_PRESSES);
+        match pressed.await {
             Ok(_) => Ok(()),
             Err(ControlError::NoReaction) => Err(ControlError::FilterStayedOff),
             Err(e) => Err(e),
@@ -394,12 +398,18 @@ impl Controls {
     }
 
     /// Presses a toggle key until its LED is as wanted.
-    async fn press_until(&self, key: Key, led: Led, on: bool) -> Result<Outcome, ControlError> {
+    async fn press_until(
+        &self,
+        key: Key,
+        led: Led,
+        on: bool,
+        max_presses: usize,
+    ) -> Result<Outcome, ControlError> {
         if self.leds()?.value.is_lit(led) == on {
             return Ok(Outcome::AlreadyDone);
         }
 
-        for _ in 0..MAX_PRESSES {
+        for _ in 0..max_presses {
             let changed = self.press_and_watch(key, |leds| leds.is_lit(led) == on);
             if changed.await?.is_some() {
                 return Ok(Outcome::Changed);

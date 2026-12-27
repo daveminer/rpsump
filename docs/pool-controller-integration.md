@@ -3,9 +3,10 @@
 > **Status: the adapter is connected and phase 1 (listening) is done: the controller speaks
 > the expected protocol. Phase 2 decodes a recording of it correctly but has not run on the
 > Pi. Phases 3 and 4 (the light, pool/spa switching) are written and tested against a
-> simulated controller, but have never pressed a real button; they are off unless
-> `POOL_CONTROLLER_READ_ONLY=false`. The thermostat, "spa ready by", alerts, history, lights,
-> blower and virtual remote are written and tested the same way. The thermostat is off by
+> simulated controller. Both lights work on the real panel (2026-12-27); pool/spa switching
+> has not been tried on it. They are off unless
+> `POOL_CONTROLLER_READ_ONLY=false`. The thermostat, "spa ready by", alerts, history, lights
+> and virtual remote are written and tested the same way. The thermostat is off by
 > default, and when enabled it only logs until `THERMOSTAT_DRY_RUN=false`.**
 > Updated 2026-12-27 from photos of the main unit and the Pi's box. Items marked
 > **[confirm]** need a photo or an answer before the step that depends on them.
@@ -139,12 +140,17 @@ Spa mode, recorded the same day, reads just as cleanly: Spa and Filter LEDs, `Sp
 page counts down. We expect the controller to return to pool mode when it ends **[confirm]**;
 the thermostat would then use the pool target. The manuals don't describe this countdown.
 
-**We send keys as a remote panel (`00 03`), not a local one (`00 02`).** Service mode is how
-a technician locks out remote keypads while working. The Python library sends `00 02`, the
-main unit's own panel, which may bypass that lockout. As a second layer, we refuse to
-transmit whenever the Service LED is on. We assume `00 03` uses the same payload as
-`00 02`; a real wired remote or the first light test will confirm it. `HEATER_1` exists
-only as a wireless key.
+**We send keys as a wireless remote (`00 83`), not as the main unit's panel (`00 02`).**
+Service mode is how a technician locks out remote keypads while working. The Python library
+sends `00 02`, which may bypass that lockout. As a second layer, we refuse to transmit
+whenever the Service LED is on.
+
+We first sent `00 03`, a wired remote, with 2-byte codes. On 2026-12-27 the port sent 122
+bytes, about ten presses over two light requests, and the panel didn't react. The
+[ESPHome component](https://github.com/arjeousski/esphome_aqualogic) sends 4-byte codes in
+wired frames by default and calls 2-byte codes a legacy format, so ours were probably the
+wrong size. The wireless format is recorded working here (below), and
+presses sent with it registered the same day.
 
 The recordings include presses of the owner's wireless remote. Its pool/spa press was
 `00 83` with payload `01 40 00 00 00 40 00 00 00 00`, which confirms the `POOL_SPA` code
@@ -156,10 +162,10 @@ Test vectors, computed from those rules:
 | Frame | Bytes |
 |---|---|
 | Keep-alive | `10 02 01 01 00 14 10 03` |
-| `LIGHTS` | `10 02 00 03 00 01 00 01 00 17 10 03` |
-| `POOL_SPA` | `10 02 00 03 40 00 40 00 00 95 10 03` |
-| `FILTER` | `10 02 00 03 80 00 80 00 01 15 10 03` |
-| `MINUS` (has escapes) | `10 02 00 03 10 00 00 10 00 00 00 35 10 03` |
+| `LIGHTS` | `10 02 00 83 01 00 01 00 00 00 01 00 00 00 00 98 10 03` |
+| `POOL_SPA` | `10 02 00 83 01 40 00 00 00 40 00 00 00 00 01 16 10 03` |
+| `FILTER` | `10 02 00 83 01 80 00 00 00 80 00 00 00 00 01 96 10 03` |
+| `MINUS` (has escapes) | `10 02 00 83 01 10 00 00 00 00 10 00 00 00 00 00 00 b6 10 03` |
 | `HEATER_1` | `10 02 00 83 01 00 00 04 00 00 00 04 00 00 00 9e 10 03` |
 
 **Timing is the main technical risk.** The controller is the bus master, and a real remote
@@ -185,7 +191,7 @@ src/hydro/pool_controller/
   keys.rs     the keys we may press, and their frames
   bus.rs      thread: read and publish state, send a key after a keep-alive
   status.rs   the GET /pool/status response
-    control.rs  lights, blower, filter, menu keys and pool/spa switching
+    control.rs  lights, filter, menu keys and pool/spa switching
   mode_watch.rs  heater off after any mode change; filter back on after the spa limit
 src/hydro/thermostat.rs    heat decision, no I/O
 src/hydro/pool_heat.rs     holds the targets; applies the decisions to the relay
@@ -238,7 +244,7 @@ group.
 |---|---|
 | `GET /pool/status` | Mode, temperatures with age, LEDs, display text, bus health. Mode and LEDs are `null` when the bus is stale. `canControl` says whether the routes below work; `spaMinutesLeft` is the time until the spa's limit; `modeChange` follows a switch (`selecting`, `valvesTurning`, `restoringFilter`, `done`, `failed`) |
 | `POST /pool/mode` | `{"mode": "pool" \| "spa"}`; `202` when started, `200` if already there. Spillover isn't offered: it is not enabled here, and looking for a missing mode would cycle the valves |
-| `POST /pool/equipment` | `{"name": "spaLight" \| "poolLight" \| "blower" \| "filter", "on": true}`; `200` once the LED confirms it. `spaLight` is our first transmit test |
+| `POST /pool/equipment` | `{"name": "spaLight" \| "poolLight" \| "filter", "on": true}`; `200` once the LED confirms it. The pool light is the panel's Lights, the spa light its Aux1 |
 | `POST /pool/key` | `{"key": "menu" \| "left" \| "right" \| "plus" \| "minus"}`; `200` once sent. Never repeated automatically: only the display shows whether it worked. `plus` and `minus` are refused in the Configuration menu |
 | `POST /pool/heat` | `{"enabled": true, "poolF": 84, "spaF": 100}`; `400` if a target is over its limit |
 | `POST /pool/ready`, `DELETE /pool/ready` | `{"at": "2027-01-01T00:00:00Z", "spaF": 101}`; plans a warm spa, or cancels it |
@@ -481,7 +487,7 @@ The original list:
    existing mailer.
 3. **"Spa ready by 7 pm."** Learn the heating rate from history and start on time.
 4. **History.** Store temperature, mode, heater and pump runtime in SQLite for charts.
-5. **Spa light, pool light and blower.** Your remote labels these Lights, Aux1 and Aux2.
+5. **Pool light and spa light.** Your remote labels these Lights and Aux1. There is no blower.
 6. **Chlorinator.** The salt cell runs from its own controller, separate from the Aqua Logic,
    so the bus tells us nothing about it. Investigate integrating it after this project: its
    make and model, any serial port or relay input, and how it detects flow.
@@ -498,7 +504,7 @@ The original list:
 | 0 | Remaining answers; find the `high` fault; add the pump relay board; fix the speed-change order in `PoolPump::on` | Every **[confirm]** is answered; all four speeds work |
 | 1 (done) | Connect; record raw bytes without transmitting | Keep-alive frames with valid checksums |
 | 2 | Parser, state, `GET /pool/status`, read-only | A day of readings matches the panel |
-| 3 (built, not tried) | Transmit: pool light only | 50 of 50 commands end in the right state, with retries |
+| 3 (works, not yet run 50 times) | Transmit: lights only | 50 of 50 commands end in the right state, with retries |
 | 4 (built, not tried) | Pool/spa switching, someone watching the valves | 10 clean round trips |
 | 5 | Pump coordination and freeze speed | Pump runs when Filter turns on by itself |
 | 6 (built, not tried) | Thermostat, first logging its decisions without switching the relay | A day of sensible logged decisions; then each condition, and killing rpsump, shown to cut the heat |
@@ -512,7 +518,8 @@ ACTION=="add", SUBSYSTEM=="usb-serial", DRIVER=="ftdi_sio", ATTR{latency_timer}=
 ```
 
 `cat /sys/bus/usb-serial/devices/ttyUSB0/latency_timer` should then say `1`. If presses don't
-register at all, the unproven assumption to check first is the `00 03` frame type.
+register at all, compare the port's `tx` byte count before and after one (`TIOCGICOUNT`). If
+it rises, the Pi is sending: check the adapter's direction switching and the A/B wires next.
 
 Phase 2 can start before the hardware is connected: the parser is tested with the vectors
 above, then with recordings from phase 1. Tests cover split reads, bad checksums, escaped

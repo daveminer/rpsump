@@ -6,9 +6,11 @@ use tokio::sync::oneshot;
 
 use super::frame::encode;
 
-/// "Key press from a remote wired panel." Service mode locks these out, which
-/// is why we don't pretend to be the main unit's own panel (`00 02`).
-const REMOTE_KEY: [u8; 2] = [0x00, 0x03];
+/// "Key press from a wireless remote", the one kind recorded working on this
+/// controller. It ignored ten presses sent as a wired remote (`00 03`) with
+/// 2-byte codes on 2026-12-27. Never use `00 02`: that is the main unit's own
+/// panel, which service mode may not lock out.
+const REMOTE_KEY: [u8; 2] = [0x00, 0x83];
 
 /// Every key the app is able to press. `SERVICE` is left out on purpose: it
 /// also selects System Off, which overrides freeze protection. So is pressing
@@ -22,7 +24,6 @@ pub enum Key {
     Filter,
     Lights,
     Aux1,
-    Aux2,
     Menu,
     Left,
     Right,
@@ -31,13 +32,12 @@ pub enum Key {
 }
 
 impl Key {
-    fn code(self) -> u16 {
+    fn code(self) -> u32 {
         match self {
             Key::PoolSpa => 0x0040,
             Key::Filter => 0x0080,
             Key::Lights => 0x0100,
             Key::Aux1 => 0x0200,
-            Key::Aux2 => 0x0400,
             Key::Right => 0x0001,
             Key::Menu => 0x0002,
             Key::Left => 0x0004,
@@ -49,7 +49,10 @@ impl Key {
     /// The bytes of one press. The code is sent twice.
     pub fn frame(self) -> Vec<u8> {
         let code = self.code().to_le_bytes();
-        encode(REMOTE_KEY, &[code, code].concat())
+        encode(
+            REMOTE_KEY,
+            &[&[0x01], &code[..], &code[..], &[0x00]].concat(),
+        )
     }
 }
 
@@ -71,10 +74,10 @@ mod tests {
 
     // The vectors in docs/pool-controller-integration.md.
     #[rstest]
-    #[case(Key::Lights, &[0x10, 0x02, 0x00, 0x03, 0x00, 0x01, 0x00, 0x01, 0x00, 0x17, 0x10, 0x03])]
-    #[case(Key::PoolSpa, &[0x10, 0x02, 0x00, 0x03, 0x40, 0x00, 0x40, 0x00, 0x00, 0x95, 0x10, 0x03])]
-    #[case(Key::Minus, &[0x10, 0x02, 0x00, 0x03, 0x10, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x35, 0x10, 0x03])]
-    #[case(Key::Filter, &[0x10, 0x02, 0x00, 0x03, 0x80, 0x00, 0x80, 0x00, 0x01, 0x15, 0x10, 0x03])]
+    #[case(Key::Lights, &[0x10, 0x02, 0x00, 0x83, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x98, 0x10, 0x03])]
+    #[case(Key::PoolSpa, &[0x10, 0x02, 0x00, 0x83, 0x01, 0x40, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0x00, 0x01, 0x16, 0x10, 0x03])]
+    #[case(Key::Minus, &[0x10, 0x02, 0x00, 0x83, 0x01, 0x10, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xb6, 0x10, 0x03])]
+    #[case(Key::Filter, &[0x10, 0x02, 0x00, 0x83, 0x01, 0x80, 0x00, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x01, 0x96, 0x10, 0x03])]
     fn frames_match_the_documented_bytes(#[case] key: Key, #[case] expected: &[u8]) {
         assert_eq!(key.frame(), expected);
     }

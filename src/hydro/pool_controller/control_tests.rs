@@ -35,7 +35,7 @@ pub(in crate::hydro) struct Panel {
     spillover_enabled: bool,
     pub(in crate::hydro) filter: bool,
     light: bool,
-    aux: [bool; 2],
+    aux1: bool,
     display: [&'static str; 2],
     pub(in crate::hydro) service: bool,
     /// Whether the filter comes back by itself after the valves have turned.
@@ -59,7 +59,7 @@ impl Panel {
             spillover_enabled: false,
             filter: true,
             light: false,
-            aux: [false; 2],
+            aux1: false,
             display: ["", ""],
             service: false,
             restores_filter: false,
@@ -93,8 +93,7 @@ impl Panel {
         match key {
             Key::PoolSpa => self.next_mode(),
             Key::Lights => self.light = !self.light,
-            Key::Aux1 => self.aux[0] = !self.aux[0],
-            Key::Aux2 => self.aux[1] = !self.aux[1],
+            Key::Aux1 => self.aux1 = !self.aux1,
             Key::Menu | Key::Left | Key::Right | Key::Plus | Key::Minus => {}
             Key::Filter => {
                 // The thing the real sequence must never do.
@@ -126,8 +125,7 @@ impl Panel {
         }];
         leds.extend(self.filter.then_some(Led::Filter));
         leds.extend(self.light.then_some(Led::Lights));
-        leds.extend(self.aux[0].then_some(Led::Aux1));
-        leds.extend(self.aux[1].then_some(Led::Aux2));
+        leds.extend(self.aux1.then_some(Led::Aux1));
         leds.extend(self.service.then_some(Led::Service));
         let mut frames = vec![
             ([1, 2], led_payload(&leds, &[])),
@@ -413,14 +411,14 @@ async fn allows_one_change_at_a_time() {
     let again = sim.controls.start_mode_change(TargetMode::Spa);
     assert_eq!(again, Err(ControlError::Busy));
     assert_eq!(
-        sim.controls.set(Equipment::SpaLight, true).await,
+        sim.controls.set(Equipment::PoolLight, true).await,
         Err(ControlError::Busy)
     );
 
     tokio::time::sleep(LONG).await;
     assert_eq!(sim.step(), Some(Step::Done));
     assert_eq!(
-        sim.controls.set(Equipment::SpaLight, true).await,
+        sim.controls.set(Equipment::PoolLight, true).await,
         Ok(Outcome::Changed)
     );
 }
@@ -472,7 +470,7 @@ async fn stops_for_service_mode() {
     assert_eq!(sim.controls.mode_change().unwrap().error, Some(locked));
     assert_eq!(sim.keys(), [Key::PoolSpa]);
     assert_eq!(
-        sim.controls.set(Equipment::SpaLight, true).await,
+        sim.controls.set(Equipment::PoolLight, true).await,
         Err(locked)
     );
 }
@@ -496,7 +494,7 @@ async fn does_not_repeat_a_press_it_cannot_judge() {
     let sim = Sim::start(Panel::new(PoolMode::Spa)).await;
     sim.panel().silent = true;
 
-    let result = sim.controls.set(Equipment::SpaLight, true).await;
+    let result = sim.controls.set(Equipment::PoolLight, true).await;
     assert_eq!(result, Err(ControlError::Blocked(Blocked::NoContact)));
     assert_eq!(sim.keys(), [Key::Lights]);
 }
@@ -509,7 +507,7 @@ async fn does_nothing_when_already_there() {
 
     let mode = sim.controls.start_mode_change(TargetMode::Spa);
     assert_eq!(mode, Ok(Outcome::AlreadyDone));
-    let light = sim.controls.set(Equipment::SpaLight, false).await;
+    let light = sim.controls.set(Equipment::PoolLight, false).await;
     assert_eq!(light, Ok(Outcome::AlreadyDone));
     assert!(sim.keys().is_empty());
     assert!(heater.is_on().await);
@@ -522,12 +520,12 @@ async fn switches_the_light_on_and_off() {
     let sim = Sim::start(panel).await;
 
     assert_eq!(
-        sim.controls.set(Equipment::SpaLight, true).await,
+        sim.controls.set(Equipment::PoolLight, true).await,
         Ok(Outcome::Changed)
     );
     assert!(sim.panel().light);
     assert_eq!(
-        sim.controls.set(Equipment::SpaLight, false).await,
+        sim.controls.set(Equipment::PoolLight, false).await,
         Ok(Outcome::Changed)
     );
     assert!(!sim.panel().light);
@@ -559,7 +557,7 @@ async fn finishes_the_job_when_spa_time_runs_out() {
     assert!(!heater.is_on().await);
     assert!(!heater.on().await);
     assert_eq!(
-        sim.controls.set(Equipment::SpaLight, true).await,
+        sim.controls.set(Equipment::PoolLight, true).await,
         Err(ControlError::Busy)
     );
 
@@ -638,9 +636,8 @@ async fn first_contact_leaves_the_heater_on() {
 }
 
 #[rstest]
-#[case(Equipment::SpaLight, Key::Lights)]
-#[case(Equipment::PoolLight, Key::Aux1)]
-#[case(Equipment::Blower, Key::Aux2)]
+#[case(Equipment::PoolLight, Key::Lights)]
+#[case(Equipment::SpaLight, Key::Aux1)]
 #[case(Equipment::Filter, Key::Filter)]
 #[tokio::test(start_paused = true)]
 async fn switches_each_piece_of_equipment(#[case] equipment: Equipment, #[case] key: Key) {
@@ -657,6 +654,19 @@ async fn switches_each_piece_of_equipment(#[case] equipment: Equipment, #[case] 
         Ok(Outcome::Changed)
     );
     assert_eq!(sim.keys(), [key, key]);
+}
+
+/// The web app hangs up after 15 seconds, and would never show the reason.
+#[tokio::test(start_paused = true)]
+async fn says_a_light_did_not_react_before_the_web_app_hangs_up() {
+    let mut panel = Panel::new(PoolMode::Pool);
+    panel.fates = vec![Fate::Lost; 100].into();
+    let sim = Sim::start(panel).await;
+
+    let started = now();
+    let result = sim.controls.set(Equipment::PoolLight, true).await;
+    assert_eq!(result, Err(ControlError::NoReaction));
+    assert!(now() - started < Duration::from_secs(14));
 }
 
 #[tokio::test(start_paused = true)]
