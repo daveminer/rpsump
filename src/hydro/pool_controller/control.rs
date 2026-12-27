@@ -78,8 +78,8 @@ pub enum Equipment {
 impl Equipment {
     fn key_and_led(self) -> (Key, Led) {
         match self {
-            Equipment::SpaLight => (Key::Lights, Led::Lights),
-            Equipment::PoolLight => (Key::Aux1, Led::Aux1),
+            Equipment::SpaLight => (Key::Aux1, Led::Aux1),
+            Equipment::PoolLight => (Key::Lights, Led::Lights),
             Equipment::Filter => (Key::Filter, Led::Filter),
         }
     }

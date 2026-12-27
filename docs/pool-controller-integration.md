@@ -3,8 +3,8 @@
 > **Status: the adapter is connected and phase 1 (listening) is done: the controller speaks
 > the expected protocol. Phase 2 decodes a recording of it correctly but has not run on the
 > Pi. Phases 3 and 4 (the light, pool/spa switching) are written and tested against a
-> simulated controller. The first real presses (2026-12-27, lights) were ignored; the key
-> format has changed since and has not been tried. They are off unless
+> simulated controller. Both lights work on the real panel (2026-12-27); pool/spa switching
+> has not been tried on it. They are off unless
 > `POOL_CONTROLLER_READ_ONLY=false`. The thermostat, "spa ready by", alerts, history, lights
 > and virtual remote are written and tested the same way. The thermostat is off by
 > default, and when enabled it only logs until `THERMOSTAT_DRY_RUN=false`.**
@@ -149,7 +149,8 @@ We first sent `00 03`, a wired remote, with 2-byte codes. On 2026-12-27 the port
 bytes, about ten presses over two light requests, and the panel didn't react. The
 [ESPHome component](https://github.com/arjeousski/esphome_aqualogic) sends 4-byte codes in
 wired frames by default and calls 2-byte codes a legacy format, so ours were probably the
-wrong size. The wireless format needs no guess: it is recorded working here (below).
+wrong size. The wireless format is recorded working here (below), and
+presses sent with it registered the same day.
 
 The recordings include presses of the owner's wireless remote. Its pool/spa press was
 `00 83` with payload `01 40 00 00 00 40 00 00 00 00`, which confirms the `POOL_SPA` code
@@ -243,7 +244,7 @@ group.
 |---|---|
 | `GET /pool/status` | Mode, temperatures with age, LEDs, display text, bus health. Mode and LEDs are `null` when the bus is stale. `canControl` says whether the routes below work; `spaMinutesLeft` is the time until the spa's limit; `modeChange` follows a switch (`selecting`, `valvesTurning`, `restoringFilter`, `done`, `failed`) |
 | `POST /pool/mode` | `{"mode": "pool" \| "spa"}`; `202` when started, `200` if already there. Spillover isn't offered: it is not enabled here, and looking for a missing mode would cycle the valves |
-| `POST /pool/equipment` | `{"name": "spaLight" \| "poolLight" \| "filter", "on": true}`; `200` once the LED confirms it. `spaLight` is our first transmit test |
+| `POST /pool/equipment` | `{"name": "spaLight" \| "poolLight" \| "filter", "on": true}`; `200` once the LED confirms it. The pool light is the panel's Lights, the spa light its Aux1 |
 | `POST /pool/key` | `{"key": "menu" \| "left" \| "right" \| "plus" \| "minus"}`; `200` once sent. Never repeated automatically: only the display shows whether it worked. `plus` and `minus` are refused in the Configuration menu |
 | `POST /pool/heat` | `{"enabled": true, "poolF": 84, "spaF": 100}`; `400` if a target is over its limit |
 | `POST /pool/ready`, `DELETE /pool/ready` | `{"at": "2027-01-01T00:00:00Z", "spaF": 101}`; plans a warm spa, or cancels it |
@@ -486,7 +487,7 @@ The original list:
    existing mailer.
 3. **"Spa ready by 7 pm."** Learn the heating rate from history and start on time.
 4. **History.** Store temperature, mode, heater and pump runtime in SQLite for charts.
-5. **Spa light and pool light.** Your remote labels these Lights and Aux1. There is no blower.
+5. **Pool light and spa light.** Your remote labels these Lights and Aux1. There is no blower.
 6. **Chlorinator.** The salt cell runs from its own controller, separate from the Aqua Logic,
    so the bus tells us nothing about it. Investigate integrating it after this project: its
    make and model, any serial port or relay input, and how it detects flow.
@@ -503,7 +504,7 @@ The original list:
 | 0 | Remaining answers; find the `high` fault; add the pump relay board; fix the speed-change order in `PoolPump::on` | Every **[confirm]** is answered; all four speeds work |
 | 1 (done) | Connect; record raw bytes without transmitting | Keep-alive frames with valid checksums |
 | 2 | Parser, state, `GET /pool/status`, read-only | A day of readings matches the panel |
-| 3 (built, not tried) | Transmit: pool light only | 50 of 50 commands end in the right state, with retries |
+| 3 (works, not yet run 50 times) | Transmit: lights only | 50 of 50 commands end in the right state, with retries |
 | 4 (built, not tried) | Pool/spa switching, someone watching the valves | 10 clean round trips |
 | 5 | Pump coordination and freeze speed | Pump runs when Filter turns on by itself |
 | 6 (built, not tried) | Thermostat, first logging its decisions without switching the relay | A day of sensible logged decisions; then each condition, and killing rpsump, shown to cut the heat |
