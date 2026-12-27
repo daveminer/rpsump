@@ -134,8 +134,9 @@ temperature and "Heat Pump / Manual Off". A few other types (`04 07`, `04 a0`, `
 `00 04`) appear rarely; we don't know them and ignore them.
 
 Spa mode, recorded the same day, reads just as cleanly: Spa and Filter LEDs, `Spa Temp`, and a
-"Spa-CountDn" page. The countdown starts at about 6 hours. We expect the controller to return
-to pool mode when it ends **[confirm]**; the thermostat would then use the pool target.
+"Spa-CountDn" page. Spa mode has a 6-hour limit (confirmed by the owner 2026-12-27), which this
+page counts down. We expect the controller to return to pool mode when it ends **[confirm]**;
+the thermostat would then use the pool target. The manuals don't describe this countdown.
 
 **We send keys as a remote panel (`00 03`), not a local one (`00 02`).** Service mode is how
 a technician locks out remote keypads while working. The Python library sends `00 02`, the
@@ -184,6 +185,7 @@ src/hydro/pool_controller/
   bus.rs      thread: read and publish state, send a key after a keep-alive
   status.rs   the GET /pool/status response
   control.rs  light and pool/spa switching
+  mode_watch.rs  heater off after any mode change; filter back on after the spa limit
 src/hydro/thermostat.rs   heat decision, no I/O; the task that applies it is not written
 ```
 
@@ -223,7 +225,7 @@ group.
 
 | Route | Purpose |
 |---|---|
-| `GET /pool/status` | Mode, temperatures with age, LEDs, display text, bus health. Mode and LEDs are `null` when the bus is stale. `canControl` says whether the routes below work; `modeChange` follows a switch (`selecting`, `valvesTurning`, `restoringFilter`, `done`, `failed`) |
+| `GET /pool/status` | Mode, temperatures with age, LEDs, display text, bus health. Mode and LEDs are `null` when the bus is stale. `canControl` says whether the routes below work; `spaMinutesLeft` is the time until the spa's limit; `modeChange` follows a switch (`selecting`, `valvesTurning`, `restoringFilter`, `done`, `failed`) |
 | `POST /pool/mode` | `{"mode": "pool" \| "spa"}`; `202` when started, `200` if already there. Spillover isn't offered: it is not enabled here, and looking for a missing mode would cycle the valves |
 | `POST /pool/light` | `{"on": true}`; `200` once the LED confirms it. Also our first transmit test |
 | `POST /pool/heat` | `{"enabled": true, "pool_f": 84, "spa_f": 100}`; `400` if a target is over its limit |
@@ -247,8 +249,16 @@ from spa to pool, with no spillover in between. The code still copes if it is ev
 
 **The filter keeps its state across a switch.** If it was on before, it must be on after.
 The Aqua Logic, as configured, leaves it off when going from spa to pool, so we turn it back
-on ourselves. This covers switches made through the Pi; switches at the panel or remote, and
-the spa countdown ending, keep the Aqua Logic's behaviour unless we decide otherwise.
+on ourselves. This covers switches made through the Pi and the end of the spa's 6-hour limit.
+After a switch at the panel or remote the filter is left alone: someone may want it off.
+
+**Any mode change turns the heater off,** whoever made it, and keeps it off until the valves
+have finished. It is not turned back on. This works in read-only mode too, since the relay is
+ours. Otherwise the end of the spa limit would leave the heater running on the pool.
+
+A change from spa to pool counts as the limit running out when the countdown had 2 minutes or
+less left. If the controller does something else at the end, such as staying in spa mode with
+the filter off, nothing here reacts to it. Watch one countdown finish to be sure.
 
 1. Require fresh state with Service and System Off both unlit. If already in the target
    mode, finish. Remember whether the Filter LED is on.
