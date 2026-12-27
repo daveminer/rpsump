@@ -311,6 +311,17 @@ impl TestApp {
             .unwrap()
     }
 
+    pub async fn post_pool(&self, token: &str, control: &str, body: Value) -> reqwest::Response {
+        let (header_name, header_value) = create_auth_header(token);
+        self.api_client
+            .post(&format!("{}/pool/{}", &self.address, control))
+            .header(header_name, header_value)
+            .json(&body)
+            .send()
+            .await
+            .unwrap()
+    }
+
     pub async fn post_pool_pump(&self, token: String, body: Value) -> reqwest::Response {
         let (header_name, header_value) = create_auth_header(&token);
         self.api_client

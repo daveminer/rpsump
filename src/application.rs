@@ -13,7 +13,7 @@ use tokio::sync::Mutex;
 use crate::config::Settings;
 use crate::controllers::{
     auth::auth_routes, garden::garden_routes, heater::heater, info::info,
-    pool_pump::pool_pump, pool_status::pool_status, sump_event::sump_event,
+    pool::{pool_light, pool_mode, pool_status}, pool_pump::pool_pump, sump_event::sump_event,
 };
 
 use crate::hydro::{gpio::Gpio, pool_controller::PoolController, Hydro};
@@ -39,9 +39,12 @@ impl Application {
         let hydro = Hydro::new(&settings.hydro, handle.clone(), gpio, repo)
             .expect("Could not create hydro object");
 
+        let pool_controller_data = Data::new(PoolController::start(
+            &settings.hydro.pool_controller,
+            hydro.heater.clone(),
+            handle.clone(),
+        ));
         let hydro_data = Data::new(Mutex::new(hydro));
-        let pool_controller_data =
-            Data::new(PoolController::start(&settings.hydro.pool_controller));
         let repo_data = Data::new(repo);
         let settings_data = Data::new(settings.clone());
         let session_key = cookie::Key::generate();
@@ -83,6 +86,8 @@ impl Application {
                 // HTTP API Routes
                 .service(heater)
                 .service(info)
+                .service(pool_light)
+                .service(pool_mode)
                 .service(pool_pump)
                 .service(pool_status)
                 .service(sump_event)

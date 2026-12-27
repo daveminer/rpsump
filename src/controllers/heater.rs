@@ -8,7 +8,7 @@ use actix_web::{
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::{auth::authenticated_user::AuthenticatedUser, hydro::Hydro};
+use crate::{auth::authenticated_user::AuthenticatedUser, hydro::Hydro, util::ApiResponse};
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -32,7 +32,13 @@ pub async fn heater(
     let mut hydro = hydro.lock().await;
 
     match params.switch {
-        HeaterLevel::On => hydro.heater.on().await,
+        HeaterLevel::On => {
+            if !hydro.heater.on().await {
+                return Ok(ApiResponse::conflict(
+                    "The heater stays off while the pool changes mode.".into(),
+                ));
+            }
+        }
         HeaterLevel::Off => hydro.heater.off().await,
     };
 

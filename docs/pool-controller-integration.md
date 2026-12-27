@@ -2,9 +2,11 @@
 
 > **Status: the adapter is connected and phase 1 (listening) is done: the controller speaks
 > the expected protocol. Phase 2 decodes a recording of it correctly but has not run on the
-> Pi. The thermostat's decision logic is written but not connected to the heater relay.
-> Everything that transmits or controls anything is still design.**
-> Updated 2026-12-26 from photos of the main unit and the Pi's box. Items marked
+> Pi. Phases 3 and 4 (the light, pool/spa switching) are written and tested against a
+> simulated controller, but have never pressed a real button; they are off unless
+> `POOL_CONTROLLER_READ_ONLY=false`. The thermostat's decision logic is written but not
+> connected to the heater relay.**
+> Updated 2026-12-27 from photos of the main unit and the Pi's box. Items marked
 > **[confirm]** need a photo or an answer before the step that depends on them.
 
 ## Summary
@@ -142,6 +144,11 @@ transmit whenever the Service LED is on. We assume `00 03` uses the same payload
 `00 02`; a real wired remote or the first light test will confirm it. `HEATER_1` exists
 only as a wireless key.
 
+The recordings include presses of the owner's wireless remote. Its pool/spa press was
+`00 83` with payload `01 40 00 00 00 40 00 00 00 00`, which confirms the `POOL_SPA` code
+(`40`). The panel's LEDs changed within 0.1 s, and one frame was enough. It also sends a
+frame with no key about every 20 seconds, probably to say it is there.
+
 Test vectors, computed from those rules:
 
 | Frame | Bytes |
@@ -172,10 +179,11 @@ AquaLogic ──RS-485── adapter ── bus thread ──► watch<PoolState
 src/hydro/pool_controller/
   frame.rs    byte stream <-> frames; pure, no I/O
   state.rs    LED bits and display text -> PoolState; pure
-  link.rs     SerialLink trait (read only for now) and its rppal::uart::Uart version
-  bus.rs      thread: read and publish state; later, send a key after a keep-alive
+  link.rs     SerialLink trait and its rppal::uart::Uart version
+  keys.rs     the three keys we may press, and their frames
+  bus.rs      thread: read and publish state, send a key after a keep-alive
   status.rs   the GET /pool/status response
-  mode.rs     pool/spa switching (not written)
+  control.rs  light and pool/spa switching
 src/hydro/thermostat.rs   heat decision, no I/O; the task that applies it is not written
 ```
 
@@ -201,7 +209,7 @@ src/hydro/thermostat.rs   heat decision, no I/O; the task that applies it is not
 |---|---|---|
 | `POOL_CONTROLLER_ENABLED` | `false` | Off means today's behaviour exactly |
 | `POOL_CONTROLLER_PORT` | none | Use a stable `/dev/serial/by-id/...` path |
-| `POOL_CONTROLLER_READ_ONLY` | `true` | Listen, but never transmit. Arrives with phase 3; until then the code cannot transmit at all |
+| `POOL_CONTROLLER_READ_ONLY` | `true` | Listen, but never transmit. Only `false` turns on the controls |
 | `POOL_CONTROLLER_STALE_SECS` | `10` | Bus silence before state counts as stale |
 | `THERMOSTAT_ENABLED` | `false` | Off means `/heater` works exactly as today |
 | `THERMOSTAT_SPEEDS` | none | Pump speeds that give the heater enough flow; none listed means no heating. Here: `low,med,max`, adding `high` once its fault is fixed |
@@ -215,10 +223,14 @@ group.
 
 | Route | Purpose |
 |---|---|
-| `GET /pool/status` | Mode, temperatures with age, LEDs, display text, bus health. Mode and LEDs are `null` when the bus is stale |
-| `POST /pool/mode` | `{"mode": "pool" \| "spa" \| "spillover"}`; `202`, or `409` if a change is running |
-| `POST /pool/light` | `{"on": true}`; also our first transmit test |
+| `GET /pool/status` | Mode, temperatures with age, LEDs, display text, bus health. Mode and LEDs are `null` when the bus is stale. `canControl` says whether the routes below work; `modeChange` follows a switch (`selecting`, `valvesTurning`, `restoringFilter`, `done`, `failed`) |
+| `POST /pool/mode` | `{"mode": "pool" \| "spa"}`; `202` when started, `200` if already there. No spillover until we know it is enabled: looking for a missing mode would cycle the valves |
+| `POST /pool/light` | `{"on": true}`; `200` once the LED confirms it. Also our first transmit test |
 | `POST /pool/heat` | `{"enabled": true, "pool_f": 84, "spa_f": 100}`; `400` if a target is over its limit |
+
+Both `POST /pool/mode` and `/pool/light` return `409` when the change isn't possible now
+(read-only, another change running, Service mode, valves still turning) and `503` when the
+controller doesn't answer.
 
 `/pool_pump` and `/info` keep their current request and response formats. So does `/heater`,
 with one change when the thermostat is enabled: `off` still works at once and also disables
@@ -236,17 +248,25 @@ the spa countdown ending, keep the Aqua Logic's behaviour unless we decide other
 
 1. Require fresh state with Service and System Off both unlit. If already in the target
    mode, finish. Remember whether the Filter LED is on.
-2. Stop heating: the thermostat opens the relay and holds it open until step 7.
+   Refuse for 45 seconds after any mode change, also after the first contact following a
+   restart: the filter may be off only because the valves are still turning.
+2. Stop heating: open the relay, and refuse to close it until the switch ends (`409` from
+   `/heater`). Until the thermostat exists, the heater is **not** turned back on.
 3. Leave the pump's speed line alone. The Aqua Logic cuts pump power while valves turn.
 4. Press once and wait for the LEDs to change. If they don't, re-read the state before
    deciding whether to press again. Give up after a few tries and report an error.
 5. Wait for the valves to finish turning. The Aqua Logic holds the filter off meanwhile so the
    servos can rotate fully; the display shows "Filter Off 35sec" and the Filter LED goes out
    (recorded 2026-12-26). Never press `FILTER` during this wait. The LEDs show the selected
-   mode, not valve position, so allow the full time plus a margin.
+   mode, not valve position, so allow the full time plus a margin:
+   45 seconds, or 10 more than the display says if that is longer.
 6. If the filter was on in step 1 and is still off, press `FILTER` once and confirm by its LED.
    It is a toggle, so re-read the LED before any retry. If it was off, leave it off.
 7. Wait for priming to finish. Leave the heater off until there is a fresh temperature.
+
+Steps 1 to 6 are built. If the mode changes elsewhere, Service mode starts, or contact is
+lost, the switch stops without pressing anything more and says so; the filter may then be
+off. Step 7 comes with the thermostat.
 
 Phase 4 confirms step 3 by watching that the pump stops before the valves move.
 
@@ -418,11 +438,21 @@ In the order I'd build them:
 | 0 | Remaining answers; find the `high` fault; add the pump relay board; fix the speed-change order in `PoolPump::on` | Every **[confirm]** is answered; all four speeds work |
 | 1 (done) | Connect; record raw bytes without transmitting | Keep-alive frames with valid checksums |
 | 2 | Parser, state, `GET /pool/status`, read-only | A day of readings matches the panel |
-| 3 | Transmit: pool light only | 50 of 50 commands end in the right state, with retries |
-| 4 | Pool/spa switching, someone watching the valves | 10 clean round trips |
+| 3 (built, not tried) | Transmit: pool light only | 50 of 50 commands end in the right state, with retries |
+| 4 (built, not tried) | Pool/spa switching, someone watching the valves | 10 clean round trips |
 | 5 | Pump coordination and freeze speed | Pump runs when Filter turns on by itself |
 | 6 | Thermostat, first logging its decisions without switching the relay | A day of sensible logged decisions; then each condition, and killing rpsump, shown to cut the heat |
 | 7 | Extras from the list above | Separate changes |
+
+**Before phase 3,** lower the adapter's delay to 1 ms, or most presses may be lost. As root, in
+`/etc/udev/rules.d/99-pool-controller.rules`, then replug the adapter:
+
+```
+ACTION=="add", SUBSYSTEM=="usb-serial", DRIVER=="ftdi_sio", ATTR{latency_timer}="1"
+```
+
+`cat /sys/bus/usb-serial/devices/ttyUSB0/latency_timer` should then say `1`. If presses don't
+register at all, the unproven assumption to check first is the `00 03` frame type.
 
 Phase 2 can start before the hardware is connected: the parser is tested with the vectors
 above, then with recordings from phase 1. Tests cover split reads, bad checksums, escaped

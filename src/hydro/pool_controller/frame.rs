@@ -134,9 +134,7 @@ fn checksum(body: &[u8]) -> u16 {
         })
 }
 
-/// Builds the bytes the controller would send. Test-only for now: the app has
-/// no way to transmit.
-#[cfg(test)]
+/// Builds the bytes of a frame.
 pub(crate) fn encode(kind: [u8; TYPE_LEN], payload: &[u8]) -> Vec<u8> {
     let mut body = kind.to_vec();
     body.extend_from_slice(payload);
