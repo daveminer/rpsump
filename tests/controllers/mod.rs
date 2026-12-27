@@ -19,7 +19,6 @@ pub mod pool_pump;
 
 pub mod sump_event;
 
-#[allow(unused)]
 pub fn link_from_email_text<'a>(text: &str) -> Vec<String> {
     let finder = LinkFinder::new();
     let links: Vec<_> = finder.links(text).collect();
@@ -54,20 +53,23 @@ pub fn param_from_email_text<'a>(text: &str, param: &str) -> Vec<String> {
     return found_params;
 }
 
-#[allow(unused)]
-async fn email_link_from_mock_server(app: &TestApp) -> String {
-    let verification_email = app
+/// The HTML of the last email sent. Decoded from the request's JSON, where the
+/// quotes around an href are escaped and would end up in the link.
+async fn last_email_html(app: &TestApp) -> String {
+    let email = app
         .email_server
         .received_requests()
         .await
         .unwrap()
         .pop()
         .unwrap();
-    let body = std::str::from_utf8(&verification_email.body).unwrap();
+    let body: Value = serde_json::from_slice(&email.body).unwrap();
 
-    let link = link_from_email_text(body);
+    body["htmlContent"].as_str().unwrap().to_string()
+}
 
-    link[0].clone()
+async fn email_link_from_mock_server(app: &TestApp) -> String {
+    link_from_email_text(&last_email_html(app).await)[0].clone()
 }
 
 // Signup no longer sends a verification email (invited accounts are verified

@@ -2,14 +2,16 @@ use chrono::{Duration, Utc};
 use rpsump::test_fixtures::gpio::build_mock_gpio;
 use rpsump::util::ApiResponse;
 use wiremock::matchers::{method, path};
-use wiremock::{Mock, ResponseTemplate};
+use wiremock::{Mock, MockGuard, ResponseTemplate};
 
-use rpsump::auth::token::Token;
 use rpsump::repository::models::user::{User, UserFilter, UserUpdateFilter};
 
-use super::signup_params_with_invite;
-use crate::common::test_app::{spawn_app, TestApp};
-use crate::controllers::{auth::password_reset_params, param_from_email_text};
+use super::{signup_params_with_invite, TEST_EMAIL};
+use crate::common::test_app::{spawn_app, spawn_app_with, TestApp};
+use crate::controllers::{
+    auth::password_reset_params, email_link_from_mock_server, last_email_html,
+    param_from_email_text,
+};
 
 const NEW_PASSWORD: &str = "new_%Password53";
 const INVALID_NEW_PASSWORD: &str = "123";
@@ -48,43 +50,10 @@ async fn reset_password_failed_invalid_password() {
 
 #[tokio::test]
 async fn reset_password_failed_token_expired() {
-    let (app, _params) = signup_and_request_password_reset().await;
+    let (app, params) = signup_and_request_password_reset().await;
     let token = get_token_from_email(&app).await;
 
-    let filter = UserFilter {
-        id: None,
-        email: None,
-        email_verification_token: None,
-        password_hash: None,
-        password_reset_token: Some(token.clone()),
-    };
-    let user: User = app
-        .repo
-        .users(filter)
-        .await
-        .unwrap()
-        .first()
-        .unwrap()
-        .clone();
-
-    let expired_token = Token {
-        user_id: user.id,
-        expires_at: Utc::now().naive_utc() - Duration::hours(1),
-        value: token.clone(),
-    };
-
-    let yesterday = Utc::now().naive_utc() - Duration::days(1);
-
-    let user_update_filter = UserUpdateFilter {
-        id: user.id,
-        email: None,
-        email_verification_token: None,
-        email_verification_token_expires_at: None,
-        password_hash: None,
-        password_reset_token: Some(Some(expired_token.value.clone())),
-        password_reset_token_expires_at: Some(yesterday),
-    };
-    let _user_update = app.repo.update_user(user_update_filter).await.unwrap();
+    expire_token(&app, params["email"].as_str().unwrap()).await;
 
     // Validate the reset password response
     let reset_response = app
@@ -123,6 +92,105 @@ async fn reset_password_success() {
     assert!(new_login_response.status().is_success());
 }
 
+#[tokio::test]
+async fn reset_email_links_to_the_web_app() {
+    let app = spawn_app_with(&build_mock_gpio(), |settings| {
+        settings.server.public_app_url = "https://nimbus.test.local".into();
+    })
+    .await;
+    let _mock_guard = mock_email_sends(&app, 1).await;
+
+    let response = request_reset(&app, TEST_EMAIL).await;
+    assert!(response.status().is_success());
+
+    // The API's own /auth/reset_password is POST only, so a link there is dead.
+    let link = email_link_from_mock_server(&app).await;
+    let token = get_token_from_email(&app).await;
+    assert_eq!(
+        link,
+        format!("https://nimbus.test.local/reset-password?token={token}")
+    );
+}
+
+#[tokio::test]
+async fn an_expired_token_is_replaced_by_a_new_request() {
+    let app = spawn_app(&build_mock_gpio()).await;
+    let _mock_guard = mock_email_sends(&app, 2).await;
+
+    request_reset(&app, TEST_EMAIL).await;
+    let expired_token = get_token_from_email(&app).await;
+    expire_token(&app, TEST_EMAIL).await;
+
+    let response = request_reset(&app, TEST_EMAIL).await;
+    assert!(response.status().is_success());
+
+    let new_token = get_token_from_email(&app).await;
+    assert_ne!(new_token, expired_token);
+
+    let old_link = app
+        .post_password_reset(&password_reset_params(expired_token, NEW_PASSWORD.into()))
+        .await;
+    assert!(old_link.status().is_client_error());
+
+    let new_link = app
+        .post_password_reset(&password_reset_params(new_token, NEW_PASSWORD.into()))
+        .await;
+    assert!(new_link.status().is_success());
+}
+
+#[tokio::test]
+async fn requesting_a_reset_does_not_reveal_whether_the_account_exists() {
+    let app = spawn_app(&build_mock_gpio()).await;
+    let _mock_guard = mock_email_sends(&app, 1).await;
+
+    let known = request_reset(&app, TEST_EMAIL).await;
+    let unknown = request_reset(&app, "nobody@test.local").await;
+
+    assert_eq!(known.status(), unknown.status());
+    let known: ApiResponse = known.json().await.unwrap();
+    let unknown: ApiResponse = unknown.json().await.unwrap();
+    assert_eq!(known.message, unknown.message);
+}
+
+async fn mock_email_sends(app: &TestApp, count: u64) -> MockGuard {
+    Mock::given(path("/"))
+        .and(method("POST"))
+        .respond_with(ResponseTemplate::new(200))
+        .named("Email sends.")
+        .expect(count)
+        .mount_as_scoped(&app.email_server)
+        .await
+}
+
+async fn request_reset(app: &TestApp, email: &str) -> reqwest::Response {
+    let mut params = serde_json::Map::new();
+    params.insert("email".into(), email.into());
+    app.post_request_password_reset(&params).await
+}
+
+/// Backdates the expiry of the reset token issued to `email`.
+async fn expire_token(app: &TestApp, email: &str) {
+    let filter = UserFilter {
+        email: Some(email.to_string()),
+        ..Default::default()
+    };
+    let user: User = app.repo.users(filter).await.unwrap().pop().unwrap();
+    assert!(user.password_reset_token.is_some());
+
+    app.repo
+        .update_user(UserUpdateFilter {
+            id: user.id,
+            email: None,
+            email_verification_token: None,
+            email_verification_token_expires_at: None,
+            password_hash: None,
+            password_reset_token: Some(user.password_reset_token),
+            password_reset_token_expires_at: Some(Utc::now().naive_utc() - Duration::days(1)),
+        })
+        .await
+        .unwrap();
+}
+
 async fn signup_and_request_password_reset() -> (TestApp, serde_json::Map<String, serde_json::Value>)
 {
     let app = spawn_app(&build_mock_gpio()).await;
@@ -130,34 +198,20 @@ async fn signup_and_request_password_reset() -> (TestApp, serde_json::Map<String
 
     // Only the reset email is sent now: invited accounts are verified on
     // signup, so no verification mail goes out.
-    let _mock_guard = Mock::given(path("/"))
-        .and(method("POST"))
-        .respond_with(ResponseTemplate::new(200))
-        .named("Email sends.")
-        .expect(1)
-        .mount_as_scoped(&app.email_server)
-        .await;
+    let _mock_guard = mock_email_sends(&app, 1).await;
 
     // Signup
     let response = app.post_signup(&params).await;
     assert!(response.status().is_success());
 
     // Request a password reset
-    let email = params["email"].as_str().unwrap().to_string();
-    let mut map = serde_json::Map::new();
-    map.insert("email".into(), email.clone().into());
-    let reset_password_response = app.post_request_password_reset(&map).await;
+    let reset_password_response =
+        request_reset(&app, params["email"].as_str().unwrap()).await;
     assert!(reset_password_response.status().is_success());
 
     (app, params)
 }
 
 async fn get_token_from_email(app: &TestApp) -> String {
-    let mut reqs = app.email_server.received_requests().await.unwrap();
-
-    let pw_confirm = reqs.pop().unwrap();
-
-    let body = std::str::from_utf8(&pw_confirm.body).unwrap();
-    let params = param_from_email_text(body, "token");
-    params[0].clone()
+    param_from_email_text(&last_email_html(app).await, "token")[0].clone()
 }

@@ -64,14 +64,8 @@ async fn request_password_reset(
     if users.len() == 1 {
         let mut user = users.first().unwrap().clone();
 
-        if let Some(token) = user.password_reset_token_expires_at {
-            if token < chrono::Utc::now().naive_utc() {
-                return Ok(ApiResponse::bad_request(
-                    "Password reset request expired; please try again.".to_string(),
-                ));
-            }
-        }
-
+        // Overwrites any earlier token, expired or not, so only the newest link
+        // works.
         let token = match repo.create_password_reset(user.clone()).await {
             Ok(token) => token,
             Err(e) => return Ok(error_response(e, "Could not save password reset token")),
@@ -82,7 +76,7 @@ async fn request_password_reset(
         let _ = send_password_reset(
             user,
             &settings.mailer.server_url,
-            settings.server.public_host.as_str(),
+            settings.server.public_app_url.as_str(),
             auth_token,
         )
         .await;

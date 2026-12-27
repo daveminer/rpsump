@@ -94,8 +94,9 @@ pub struct ServerConfig {
     pub port: u16,
     pub public_host: String,
     /// Canonical base URL of the browser app, e.g. `https://nimbus.example.com`.
-    /// Used to build links mailed to users (invites), which must land on the
-    /// front end rather than this API. Set via `PUBLIC_APP_URL`.
+    /// Used to build links mailed to users (invites, password resets), which
+    /// must land on the front end rather than this API. Set via
+    /// `PUBLIC_APP_URL`.
     pub public_app_url: String,
     pub access_token_duration_minutes: u16,
     pub refresh_token_duration_days: u8,
