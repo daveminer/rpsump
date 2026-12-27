@@ -72,10 +72,12 @@ pub async fn send_error_email(mailer: &MailerConfig, error_msg: &str) -> Result<
     send(&mailer.auth_token, email, &mailer.server_url).await
 }
 
+/// `app_url` is the browser app's base URL (PUBLIC_APP_URL): the API only
+/// accepts the new password as a POST, so the link has to open a page there.
 pub async fn send_password_reset(
     user: User,
     mailer_url: &str,
-    server_url: &str,
+    app_url: &str,
     auth_token: &str,
 ) -> Result<(), Error> {
     if user.password_reset_token.is_none() {
@@ -83,7 +85,7 @@ pub async fn send_password_reset(
     }
 
     let email =
-        new_password_reset_email(&user.email, server_url, user.password_reset_token.unwrap())?;
+        new_password_reset_email(&user.email, app_url, user.password_reset_token.unwrap())?;
 
     send(auth_token, email, mailer_url).await
 }
@@ -200,18 +202,33 @@ fn new_error_email(contact_email: &str, error_msg: &str) -> Email {
 
 fn new_password_reset_email(
     contact_email: &str,
-    server_url: &str,
+    app_url: &str,
     token: String,
 ) -> Result<Email, Error> {
-    let link = format!("{}/auth/reset_password?token={}", server_url, token);
+    let link = format!(
+        "{}/reset-password?token={}",
+        app_url.trim_end_matches('/'),
+        token
+    );
 
     Ok(Email {
-        to: vec![Contact{ email: contact_email.to_string(), name: None}],
+        to: vec![Contact {
+            email: contact_email.to_string(),
+            name: None,
+        }],
         sender: Contact {
             name: Some("RPSump".to_string()),
-            email: "robo@halyard.systems".to_string()
+            email: "robo@halyard.systems".to_string(),
         },
         subject: "RPSump Password Reset".to_string(),
-        html_content: format!("<!DOCTYPE html><html><body><h1>Reset your password</h1><p>Follow this link to reset your password:http://{}</p></body></html>", link),
-        })
+        html_content: format!(
+            "<!DOCTYPE html><html><body>\
+             <h1>Reset your password</h1>\
+             <p><a href=\"{}\">Choose a new password</a></p>\
+             <p>Or paste this link into your browser: {}</p>\
+             <p>This link expires in 1 hour and can only be used once.</p>\
+             </body></html>",
+            link, link
+        ),
+    })
 }

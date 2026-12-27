@@ -29,14 +29,14 @@ impl User {
         sendinblue::send_email_verification(self, mailer, server_url).await
     }
 
-    #[tracing::instrument(name = "Send password reset", skip(self, server_url, auth_token), fields(user_id = self.id))]
+    #[tracing::instrument(name = "Send password reset", skip(self, app_url, auth_token), fields(user_id = self.id))]
     pub async fn send_password_reset(
         self,
         mailer_url: &str,
-        server_url: &str,
+        app_url: &str,
         auth_token: &str,
     ) -> Result<(), anyhow::Error> {
-        sendinblue::send_password_reset(self, mailer_url, server_url, auth_token).await
+        sendinblue::send_password_reset(self, mailer_url, app_url, auth_token).await
     }
 }
 
