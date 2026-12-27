@@ -1,5 +1,5 @@
 use chrono::{Duration, NaiveDateTime, Utc};
-use rand::{distributions::Alphanumeric, Rng};
+use rand::{distr::Alphanumeric, RngExt};
 
 pub const EMAIL_CONFIRM_TOKEN_VALIDITY_DURATION: i64 = 3600 * 24;
 pub const PASSWORD_RESET_TOKEN_VALIDITY_DURATION: i64 = 3600; // 1 hour in seconds
@@ -35,7 +35,7 @@ impl Token {
     fn new_token(user_id: i32, duration: i64) -> Self {
         let now = Utc::now().naive_utc();
         let expires_at = now + Duration::seconds(duration);
-        let value: String = rand::thread_rng()
+        let value: String = rand::rng()
             .sample_iter(&Alphanumeric)
             .take(TOKEN_LENGTH)
             .map(char::from)
