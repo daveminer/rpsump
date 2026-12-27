@@ -100,7 +100,7 @@ connection is wired and doesn't use the base receiver, so it isn't affected.
 
 ### Still needed from the site
 
-1. The pump's label.
+1. The pump's manufacture date, from its label.
 2. The Aqua Logic's software revision (Diagnostics menu).
 
 ## Protocol
@@ -224,7 +224,7 @@ group.
 | Route | Purpose |
 |---|---|
 | `GET /pool/status` | Mode, temperatures with age, LEDs, display text, bus health. Mode and LEDs are `null` when the bus is stale. `canControl` says whether the routes below work; `modeChange` follows a switch (`selecting`, `valvesTurning`, `restoringFilter`, `done`, `failed`) |
-| `POST /pool/mode` | `{"mode": "pool" \| "spa"}`; `202` when started, `200` if already there. No spillover until we know it is enabled: looking for a missing mode would cycle the valves |
+| `POST /pool/mode` | `{"mode": "pool" \| "spa"}`; `202` when started, `200` if already there. Spillover isn't offered: it is not enabled here, and looking for a missing mode would cycle the valves |
 | `POST /pool/light` | `{"on": true}`; `200` once the LED confirms it. Also our first transmit test |
 | `POST /pool/heat` | `{"enabled": true, "pool_f": 84, "spa_f": 100}`; `400` if a target is over its limit |
 
@@ -240,6 +240,10 @@ heating, but `on` returns `409`, because it would bypass every check below.
 
 `POOL_SPA` cycles pool → spa → spillover (if enabled) → pool, so a blind retry could
 overshoot.
+
+Spillover draws from the pool and returns to the spa, so the spa overflows into the pool. It
+is off by default in the Aqua Logic, and appears to be off here: in the recording, one press went straight
+from spa to pool, with no spillover in between. The code still copes if it is ever enabled.
 
 **The filter keeps its state across a switch.** If it was on before, it must be on after.
 The Aqua Logic, as configured, leaves it off when going from spa to pool, so we turn it back
@@ -373,9 +377,10 @@ relay; the Pi controls its speed, with the pump in External Control Only mode.
   the last speed, so set one by hand after a deploy, crash or power cut. Saving and
   restoring it automatically was considered and declined.
 
-### The pump: Pentair SuperFlo VS
+### The pump: Sta-Rite SuperMax VS
 
-The control panel is branded Sta-Rite (a Pentair brand). `low` is its Speed 1, 1380 RPM, and
+Confirmed by the owner 2026-12-27. Sta-Rite is a Pentair brand, and the pump shares its manual
+with the SuperFlo VS and VST. `low` is its Speed 1, 1380 RPM, and
 is the lowest speed at which the heater runs without a flow error (tested in
 pool mode 2026-12-26; the owner expects the same in spa mode). A
 clogged filter lowers the flow at that speed, so the heater's own flow switch stays the backup.
@@ -397,8 +402,8 @@ Filter relay is a supported setup. From its manual:
   below spec, even though most speeds work. Fix: a 4-channel relay board that switches the
   pump's own 5 V output (red wire) to its inputs, set to trigger on a high signal. Never
   join that red wire to the Pi's 5 V supply.
-- **RS-485 is probably unavailable.** Pentair lists it only for SuperFlo **VST** and SuperMax
-  VS pumps made after 10/15/20. If the label says VST and it is newer, RS-485 control is
+- **RS-485 depends on the pump's age.** Pentair supports it for SuperFlo VST and SuperMax
+  VS pumps made after 10/15/20, so the date on the label decides. If it is newer, RS-485 control is
   possible, but on its own adapter: never join it to the Aqua Logic's bus.
 
 **Known fault: `high` acts like "off".** BCM 20 was held high for 12 seconds and read back
@@ -466,9 +471,12 @@ every 16 to 20.
 
 ## Open questions
 
-1. Does the pump's label say VS or VST, and when was it made?
-2. Is spillover used? Which timers are programmed on the Aqua Logic?
-3. How long is the cable run between the two boxes?
+1. When was the pump made? After 10/15/20 means RS-485 control is possible.
+2. Which timers are programmed on the Aqua Logic?
+
+Answered 2026-12-27: the pump is a SuperMax VS; spillover appears to be off (see "Switching
+pool and spa"); the cable run is 3 to 4 feet, far below the 500 ft limit, so it needs no
+termination resistor.
 
 ## Sources
 

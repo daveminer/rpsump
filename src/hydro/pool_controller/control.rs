@@ -43,8 +43,8 @@ const VALVE_MARGIN: Duration = Duration::from_secs(10);
 /// A longer time on the display than this is taken as a misreading.
 const MAX_VALVE_TIME: Duration = Duration::from_secs(300);
 
-/// Spillover is not offered: we don't know whether this controller has it
-/// enabled, and looking for a mode that isn't there would cycle the valves.
+/// Spillover is not offered: this controller doesn't seem to have it enabled,
+/// and looking for a mode that isn't there would cycle the valves.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum TargetMode {
