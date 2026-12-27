@@ -8,7 +8,11 @@ use actix_web::{
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::{auth::authenticated_user::AuthenticatedUser, hydro::Hydro, util::ApiResponse};
+use crate::{
+    auth::authenticated_user::AuthenticatedUser,
+    hydro::{pool_system::PoolSystem, Hydro},
+    util::ApiResponse,
+};
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -23,12 +27,26 @@ pub struct HeaterParams {
 }
 
 #[post("/heater")]
-#[tracing::instrument(skip(_user, hydro))]
+#[tracing::instrument(skip(_user, hydro, pool))]
 pub async fn heater(
     params: web::Json<HeaterParams>,
     _user: AuthenticatedUser,
     hydro: Data<Mutex<Hydro>>,
+    pool: Data<PoolSystem>,
 ) -> Result<HttpResponse> {
+    if let Some(heat) = pool.heat.as_ref().filter(|heat| heat.owns_heater()) {
+        match params.switch {
+            HeaterLevel::On => {
+                return Ok(ApiResponse::conflict(
+                    "The thermostat controls the heater. Set a target instead.".into(),
+                ));
+            }
+            // Before the relay. A decision already being made could still close
+            // it again, until the next one 5 seconds later.
+            HeaterLevel::Off => heat.disable(),
+        }
+    }
+
     let mut hydro = hydro.lock().await;
 
     match params.switch {

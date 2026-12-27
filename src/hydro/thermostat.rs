@@ -1,5 +1,5 @@
-//! Decides whether the pool heater may run. It has no clock and does no I/O,
-//! and nothing calls it yet: it does not control the heater relay.
+//! Decides whether the pool heater may run. It has no clock and does no I/O;
+//! `pool_heat` applies its decisions.
 //!
 //! The rule throughout is that anything unknown, old or contradictory means
 //! "don't heat". See `docs/pool-controller-integration.md`.
@@ -14,7 +14,7 @@ use super::{
 };
 
 /// No setting can raise a target above this. It is the UL limit for spas.
-const ABSOLUTE_MAX_F: f32 = 104.0;
+pub const ABSOLUTE_MAX_F: f32 = 104.0;
 
 /// Heating starts this far below the target, and stops at the target.
 const START_BELOW_TARGET_F: f32 = 1.0;

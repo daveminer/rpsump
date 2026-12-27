@@ -1,4 +1,5 @@
-//! Light and pool/spa switching, by pressing keys and watching the panel's LEDs.
+//! Lights, blower, filter and pool/spa switching, by pressing keys and
+//! watching the panel's LEDs.
 //!
 //! Presses can be lost and every key is a toggle or a cycle, so the rule
 //! throughout is: press once, read the panel, and only then decide what's next.
@@ -61,6 +62,52 @@ impl From<TargetMode> for PoolMode {
     }
 }
 
+/// Things with an on/off key and an LED. The names are what is wired up here;
+/// the keys are labelled Lights, Aux1, Aux2 and Filter.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Equipment {
+    SpaLight,
+    PoolLight,
+    Blower,
+    Filter,
+}
+
+impl Equipment {
+    fn key_and_led(self) -> (Key, Led) {
+        match self {
+            Equipment::SpaLight => (Key::Lights, Led::Lights),
+            Equipment::PoolLight => (Key::Aux1, Led::Aux1),
+            Equipment::Blower => (Key::Aux2, Led::Aux2),
+            Equipment::Filter => (Key::Filter, Led::Filter),
+        }
+    }
+}
+
+/// Keys that move through the panel's menus. No LED shows their effect, so the
+/// person pressing has to watch the display.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub enum MenuKey {
+    Menu,
+    Left,
+    Right,
+    Plus,
+    Minus,
+}
+
+impl From<MenuKey> for Key {
+    fn from(key: MenuKey) -> Self {
+        match key {
+            MenuKey::Menu => Key::Menu,
+            MenuKey::Left => Key::Left,
+            MenuKey::Right => Key::Right,
+            MenuKey::Plus => Key::Plus,
+            MenuKey::Minus => Key::Minus,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Error, PartialEq)]
 pub enum ControlError {
     #[error("Pool controls are turned off on the server.")]
@@ -77,6 +124,8 @@ pub enum ControlError {
     NoReaction,
     #[error("The mode was changed somewhere else during the switch.")]
     ChangedElsewhere,
+    #[error("The Configuration menu can only be changed at the panel.")]
+    ConfigurationMenu,
     #[error("The filter didn't come back on. Check it at the panel.")]
     FilterStayedOff,
 }
@@ -142,20 +191,55 @@ impl Controls {
         *self.lock_mode_change()
     }
 
-    pub async fn set_light(&self, on: bool) -> Result<Outcome, ControlError> {
+    /// Returns once the LED confirms it.
+    pub async fn set(&self, equipment: Equipment, on: bool) -> Result<Outcome, ControlError> {
         let turn = self.take_turn()?;
+        if equipment == Equipment::Filter && self.valves_may_be_turning() {
+            return Err(ControlError::ValvesTurning);
+        }
+
+        let (key, led) = equipment.key_and_led();
         let controls = self.clone();
 
         // On its own task, so a browser that hangs up can't stop it half way.
         let task = self.handle.spawn(async move {
             let _turn = turn;
-            controls.press_until(Key::Lights, Led::Lights, on).await
+            // The heater must not run without water moving through it.
+            let _heater_hold = match (equipment, on) {
+                (Equipment::Filter, false) => Some(controls.heater.hold_off().await),
+                _ => None,
+            };
+            controls.press_until(key, led, on).await
         });
 
         task.await.unwrap_or_else(|e| {
-            tracing::error!("Light change stopped unexpectedly: {e}");
+            tracing::error!("Change stopped unexpectedly: {e}");
             Err(ControlError::NoReaction)
         })
+    }
+
+    /// Presses a menu key once. A lost press is not repeated: only the person
+    /// watching the display can tell.
+    pub async fn press_menu_key(&self, key: MenuKey) -> Result<(), ControlError> {
+        let _turn = self.take_turn()?;
+        self.leds()?;
+
+        // It is locked, but someone may have unlocked it at the panel. It can
+        // reset the whole system.
+        if matches!(key, MenuKey::Plus | MenuKey::Minus) && self.shows_configuration_menu() {
+            return Err(ControlError::ConfigurationMenu);
+        }
+
+        match self.press(key.into()).await? {
+            true => Ok(()),
+            false => Err(ControlError::NoReaction),
+        }
+    }
+
+    fn shows_configuration_menu(&self) -> bool {
+        let state = self.state.borrow();
+        let display = state.display.as_ref();
+        display.is_some_and(|d| d.value.join(" ").to_lowercase().contains("config"))
     }
 
     /// Checks that a switch is possible and starts it. Follow it through
@@ -167,7 +251,7 @@ impl Controls {
 
         // Someone may have just switched at the panel. The filter is then off
         // only for the moment, and would wrongly look as if it had been off.
-        if self.settles_at().is_some_and(|at| now() < at) {
+        if self.valves_may_be_turning() {
             return Err(ControlError::ValvesTurning);
         }
 
@@ -221,7 +305,7 @@ impl Controls {
     }
 
     /// Whether a switch asked for through this app is still running.
-    pub(super) fn is_changing_mode(&self) -> bool {
+    pub fn is_changing_mode(&self) -> bool {
         self.mode_change()
             .is_some_and(|change| !matches!(change.step, Step::Done | Step::Failed))
     }
@@ -338,14 +422,7 @@ impl Controls {
             return Ok(Some(before));
         }
 
-        let (sent, was_sent) = oneshot::channel();
-        let expires = now() + SEND_WITHIN;
-        let press = KeyPress { key, expires, sent };
-        // The queue is only ever full while the port is closed.
-        self.keys.try_send(press).map_err(|_| Blocked::NoContact)?;
-        if timeout_at(expires.into(), was_sent).await.is_err() {
-            tracing::warn!("The pool controller gave no chance to press {key:?}.");
-        }
+        self.press(key).await?;
 
         // Watch even if it seems not to have been sent: it could have gone out
         // at the last moment, and pressing twice would undo it.
@@ -370,6 +447,26 @@ impl Controls {
         }
 
         Ok(None)
+    }
+
+    /// Hands one press to the bus thread. False if it wasn't sent in time.
+    async fn press(&self, key: Key) -> Result<bool, ControlError> {
+        let (sent, was_sent) = oneshot::channel();
+        let expires = now() + SEND_WITHIN;
+        let press = KeyPress { key, expires, sent };
+        // The queue is only ever full while the port is closed.
+        self.keys.try_send(press).map_err(|_| Blocked::NoContact)?;
+
+        let was_sent = matches!(timeout_at(expires.into(), was_sent).await, Ok(Ok(())));
+        if !was_sent {
+            tracing::warn!("The pool controller gave no chance to press {key:?}.");
+        }
+
+        Ok(was_sent)
+    }
+
+    fn valves_may_be_turning(&self) -> bool {
+        self.settles_at().is_some_and(|at| now() < at)
     }
 
     /// Separate, so the state isn't locked while the caller waits.
@@ -420,4 +517,4 @@ pub(super) fn now() -> Instant {
 
 #[cfg(test)]
 #[path = "control_tests.rs"]
-mod tests;
+pub(in crate::hydro) mod tests;

@@ -51,6 +51,22 @@ pub async fn send_invite(
     send(&mailer.auth_token, email, &mailer.server_url).await
 }
 
+/// `subject` and `message` go into the page as they are: never pass text that
+/// came from outside the app.
+pub async fn send_pool_alert(
+    mailer: &MailerConfig,
+    subject: &str,
+    message: &str,
+) -> Result<(), Error> {
+    let mut email = new_error_email(&mailer.error_contact, message);
+    email.subject = subject.to_string();
+    email.html_content = format!(
+        "<!DOCTYPE html><html><body><h1>{subject}</h1><p>{message}</p></body></html>"
+    );
+
+    send(&mailer.auth_token, email, &mailer.server_url).await
+}
+
 pub async fn send_error_email(mailer: &MailerConfig, error_msg: &str) -> Result<(), Error> {
     let email = new_error_email(&mailer.error_contact, error_msg);
     send(&mailer.auth_token, email, &mailer.server_url).await

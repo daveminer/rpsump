@@ -54,6 +54,19 @@ diesel::table! {
 }
 
 diesel::table! {
+    pool_sample (id) {
+        id -> Integer,
+        created_at -> Timestamp,
+        mode -> Nullable<Text>,
+        water_f -> Nullable<Float>,
+        air_f -> Nullable<Float>,
+        pump_running -> Bool,
+        pump_speed -> Text,
+        heater_on -> Bool,
+    }
+}
+
+diesel::table! {
     sump_event (id) {
         id -> Integer,
         kind -> Text,
@@ -96,6 +109,7 @@ diesel::allow_tables_to_appear_in_same_query!(
     garden_event,
     garden_schedule,
     invite,
+    pool_sample,
     refresh_token,
     sump_event,
     user,

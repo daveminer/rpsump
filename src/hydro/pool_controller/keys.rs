@@ -11,15 +11,23 @@ use super::frame::encode;
 const REMOTE_KEY: [u8; 2] = [0x00, 0x03];
 
 /// Every key the app is able to press. `SERVICE` is left out on purpose: it
-/// also selects System Off, which overrides freeze protection.
+/// also selects System Off, which overrides freeze protection. So is pressing
+/// left and right together, which unlocks the Configuration menu.
 ///
-/// All of these toggle or cycle, so never press one without knowing the
-/// current state, and never repeat one without reading the state again.
+/// Apart from the menu keys, these toggle or cycle, so never press one without
+/// knowing the current state, or repeat one without reading the state again.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Key {
     PoolSpa,
     Filter,
     Lights,
+    Aux1,
+    Aux2,
+    Menu,
+    Left,
+    Right,
+    Plus,
+    Minus,
 }
 
 impl Key {
@@ -28,6 +36,13 @@ impl Key {
             Key::PoolSpa => 0x0040,
             Key::Filter => 0x0080,
             Key::Lights => 0x0100,
+            Key::Aux1 => 0x0200,
+            Key::Aux2 => 0x0400,
+            Key::Right => 0x0001,
+            Key::Menu => 0x0002,
+            Key::Left => 0x0004,
+            Key::Minus => 0x0010,
+            Key::Plus => 0x0020,
         }
     }
 
@@ -58,6 +73,7 @@ mod tests {
     #[rstest]
     #[case(Key::Lights, &[0x10, 0x02, 0x00, 0x03, 0x00, 0x01, 0x00, 0x01, 0x00, 0x17, 0x10, 0x03])]
     #[case(Key::PoolSpa, &[0x10, 0x02, 0x00, 0x03, 0x40, 0x00, 0x40, 0x00, 0x00, 0x95, 0x10, 0x03])]
+    #[case(Key::Minus, &[0x10, 0x02, 0x00, 0x03, 0x10, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x35, 0x10, 0x03])]
     #[case(Key::Filter, &[0x10, 0x02, 0x00, 0x03, 0x80, 0x00, 0x80, 0x00, 0x01, 0x15, 0x10, 0x03])]
     fn frames_match_the_documented_bytes(#[case] key: Key, #[case] expected: &[u8]) {
         assert_eq!(key.frame(), expected);

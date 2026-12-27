@@ -200,6 +200,28 @@ impl TestApp {
             .unwrap()
     }
 
+    pub async fn get_pool_history(&self, token: &str, hours: i64) -> reqwest::Response {
+        let (header_name, header_value) = create_auth_header(token);
+
+        self.api_client
+            .get(&format!("{}/pool/history?hours={hours}", &self.address))
+            .header(header_name, header_value)
+            .send()
+            .await
+            .unwrap()
+    }
+
+    pub async fn delete_pool_ready(&self, token: &str) -> reqwest::Response {
+        let (header_name, header_value) = create_auth_header(token);
+
+        self.api_client
+            .delete(&format!("{}/pool/ready", &self.address))
+            .header(header_name, header_value)
+            .send()
+            .await
+            .unwrap()
+    }
+
     pub async fn get_sump_event(&self, token: String) -> reqwest::Response {
         let (header_name, header_value) = create_auth_header(&token);
 

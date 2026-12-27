@@ -12,11 +12,11 @@ use tokio::sync::Mutex;
 
 use crate::config::Settings;
 use crate::controllers::{
-    auth::auth_routes, garden::garden_routes, heater::heater, info::info,
-    pool::{pool_light, pool_mode, pool_status}, pool_pump::pool_pump, sump_event::sump_event,
+    auth::auth_routes, garden::garden_routes, heater::heater, info::info, pool::pool_routes,
+    pool_pump::pool_pump, sump_event::sump_event,
 };
 
-use crate::hydro::{gpio::Gpio, pool_controller::PoolController, Hydro};
+use crate::hydro::{gpio::Gpio, pool_system::PoolSystem, Hydro};
 use crate::repository::Repo;
 
 lazy_static! {
@@ -39,11 +39,7 @@ impl Application {
         let hydro = Hydro::new(&settings.hydro, handle.clone(), gpio, repo)
             .expect("Could not create hydro object");
 
-        let pool_controller_data = Data::new(PoolController::start(
-            &settings.hydro.pool_controller,
-            hydro.heater.clone(),
-            handle.clone(),
-        ));
+        let pool_data = Data::new(PoolSystem::start(&settings, &hydro, handle));
         let hydro_data = Data::new(Mutex::new(hydro));
         let repo_data = Data::new(repo);
         let settings_data = Data::new(settings.clone());
@@ -86,13 +82,11 @@ impl Application {
                 // HTTP API Routes
                 .service(heater)
                 .service(info)
-                .service(pool_light)
-                .service(pool_mode)
                 .service(pool_pump)
-                .service(pool_status)
                 .service(sump_event)
                 .service(web::scope("/auth").configure(auth_routes))
                 .service(web::scope("/garden").configure(garden_routes))
+                .service(web::scope("/pool").configure(pool_routes))
                 // Application configuration
                 .app_data(JsonConfig::default().error_handler(|err, _req| {
                     ErrorBadRequest(json!({
@@ -102,7 +96,7 @@ impl Application {
                 .app_data(settings_data.clone())
                 .app_data(repo_data.clone())
                 .app_data(hydro_data.clone())
-                .app_data(pool_controller_data.clone())
+                .app_data(pool_data.clone())
         })
         .listen(tcp_listener)
         .unwrap_or_else(|_| panic!("Could not listen on port {}", port))

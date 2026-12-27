@@ -84,8 +84,28 @@ impl PoolController {
         }
     }
 
+    /// A controller for tests, fed by hand.
+    #[cfg(test)]
+    pub(in crate::hydro) fn fake(state: watch::Receiver<PoolState>) -> Self {
+        Self {
+            enabled: true,
+            stale_after: Duration::from_secs(10),
+            state,
+            controls: None,
+        }
+    }
+
     pub fn controls(&self) -> Result<&Controls, ControlError> {
         self.controls.as_ref().ok_or(ControlError::ReadOnly)
+    }
+
+    /// A copy of the latest state.
+    pub fn state(&self) -> PoolState {
+        self.state.borrow().clone()
+    }
+
+    pub fn stale_after(&self) -> Duration {
+        self.stale_after
     }
 
     pub fn status(&self) -> PoolStatus {

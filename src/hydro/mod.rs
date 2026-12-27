@@ -20,8 +20,13 @@ pub mod debounce;
 pub mod garden;
 pub mod gpio;
 pub mod heater;
+pub mod pool_alerts;
 pub mod pool_controller;
+pub mod pool_heat;
+pub mod pool_history;
 pub mod pool_pump;
+pub mod pool_ready;
+pub mod pool_system;
 pub mod sensor;
 pub mod signal;
 mod sump;
@@ -40,6 +45,7 @@ pub struct Hydro {
     pub handle: Handle,
     pub sump: Sump,
     pub garden: Garden,
+    pub weather: WeatherClient,
 }
 
 impl Hydro {
@@ -62,7 +68,7 @@ impl Hydro {
         garden::schedule::start(
             repo,
             garden.clone(),
-            weather,
+            weather.clone(),
             config.garden.process_frequency_sec,
         );
 
@@ -81,6 +87,7 @@ impl Hydro {
             repo,
             handle,
             sump,
+            weather,
         })
     }
 }
