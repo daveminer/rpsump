@@ -23,7 +23,10 @@ pub struct PoolStatus {
     /// `null` while stale. So is everything in `panel`.
     pub mode: Option<PoolMode>,
     pub panel: Option<Panel>,
-    /// The latest change made through this app, running or finished.
+    /// Until the controller ends spa mode by itself.
+    pub spa_minutes_left: Option<u64>,
+    /// The latest change this app made or finished off, such as turning the
+    /// filter back on when the spa's time ran out.
     pub mode_change: Option<ModeChangeStatus>,
     pub temperatures: TemperatureStatus,
     pub frames: FrameCounts,
@@ -102,6 +105,10 @@ impl PoolStatus {
                 blinking: r.value.blinking(),
                 display: state.display.as_ref().map(|d| d.value.clone()),
             }),
+            spa_minutes_left: state
+                .spa_time_left(now)
+                .filter(|_| !stale)
+                .map(|left| left.as_secs().div_ceil(60)),
             temperatures: TemperatureStatus {
                 pool: temperature(state.temperatures.pool),
                 spa: temperature(state.temperatures.spa),
@@ -164,6 +171,7 @@ mod tests {
                     "blinking": [],
                     "display": ["Pool Temp 84°F", ""],
                 },
+                "spaMinutesLeft": null,
                 "temperatures": {
                     "pool": { "fahrenheit": 84.0, "ageSecs": 3 },
                     "spa": null,

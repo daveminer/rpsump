@@ -171,6 +171,8 @@ pub struct PoolState {
     pub display: Option<Reading<[String; 2]>>,
     /// How long the display last said the filter stays off for the valves.
     pub filter_off_time: Option<Reading<Duration>>,
+    /// How long the display last said spa mode will run.
+    pub spa_countdown: Option<Reading<Duration>>,
     pub temperatures: Temperatures,
     pub frames: FrameCounts,
 }
@@ -237,6 +239,21 @@ impl PoolState {
         }
     }
 
+    /// How much of the spa's time limit is left. `None` when not in spa mode or
+    /// the display hasn't said yet.
+    pub fn spa_time_left(&self, now: Instant) -> Option<Duration> {
+        let mode = self.mode_since.filter(|m| m.value == PoolMode::Spa)?;
+        self.countdown_left(mode.at, now)
+    }
+
+    /// The countdown as it stands at `now`, ignoring one shown before `since`,
+    /// which belongs to an earlier spa session.
+    pub fn countdown_left(&self, since: Instant, now: Instant) -> Option<Duration> {
+        let shown = self.spa_countdown.filter(|r| r.at >= since)?;
+        let age = now.saturating_duration_since(shown.at);
+        Some(shown.value.saturating_sub(age))
+    }
+
     fn apply_display(&mut self, lines: [String; 2], now: Instant) {
         if let Some((source, value)) = parse_temperature(&lines) {
             let reading = Some(Reading { value, at: now });
@@ -250,6 +267,10 @@ impl PoolState {
 
         if let Some(value) = parse_filter_off_time(&lines) {
             self.filter_off_time = Some(Reading { value, at: now });
+        }
+
+        if let Some(value) = parse_spa_countdown(&lines) {
+            self.spa_countdown = Some(Reading { value, at: now });
         }
 
         self.display = Some(Reading {
@@ -323,6 +344,18 @@ fn parse_filter_off_time(lines: &[String; 2]) -> Option<Duration> {
         .ok()?;
 
     Some(Duration::from_secs(seconds.into()))
+}
+
+/// Reads `Spa-CountDn 5:59 remaining`, in hours and minutes.
+fn parse_spa_countdown(lines: &[String; 2]) -> Option<Duration> {
+    let text = lines.join(" ");
+    let rest = text.trim().strip_prefix("Spa-CountDn")?;
+    let (hours, minutes) = rest.strip_suffix("remaining")?.trim().split_once(':')?;
+    let (hours, minutes) = (hours.parse::<u8>().ok()?, minutes.parse::<u8>().ok()?);
+
+    Some(Duration::from_secs(
+        (u64::from(hours) * 60 + u64::from(minutes)) * 60,
+    ))
 }
 
 #[cfg(test)]
@@ -526,6 +559,27 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn counts_down_between_displays_within_one_session() {
+        let start = Instant::now();
+        let at = |secs| start + Duration::from_secs(secs);
+        let countdown = || frame(DISPLAY, display_payload("Spa-CountDn", "1:30 remaining"));
+        let mut state = PoolState::default();
+
+        state.apply(countdown(), at(0));
+        state.apply(frame(LEDS, led_payload(&[Led::Spa], &[])), at(10));
+        // Shown before this session started.
+        assert_eq!(state.spa_time_left(at(11)), None);
+
+        state.apply(countdown(), at(20));
+        let left = Duration::from_secs(90 * 60 - 40);
+        assert_eq!(state.spa_time_left(at(60)), Some(left));
+        assert_eq!(state.spa_time_left(at(100_000)), Some(Duration::ZERO));
+
+        state.apply(frame(LEDS, led_payload(&[Led::Pool], &[])), at(70));
+        assert_eq!(state.spa_time_left(at(71)), None);
+    }
+
+    #[test]
     fn notes_when_the_mode_changed() {
         let start = Instant::now();
         let mut state = PoolState::default();
@@ -573,5 +627,7 @@ pub(crate) mod tests {
         assert_eq!(leds.mode(), Some(PoolMode::Spa));
         assert!(leds.blinking().is_empty());
         assert!(displays.contains(&["Spa-CountDn".into(), "5:59 remaining".into()]));
+        let left = state.spa_time_left(Instant::now()).unwrap();
+        assert_eq!(left.as_secs() / 60, 5 * 60 + 57);
     }
 }

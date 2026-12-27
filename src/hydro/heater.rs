@@ -2,23 +2,24 @@ use crate::hydro::gpio::Gpio;
 use crate::{config::HeaterConfig, hydro::control::Control};
 use anyhow::Error;
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicUsize, Ordering},
     Arc,
 };
 
 #[derive(Clone)]
 pub struct Heater {
     pub control: Control,
-    held_off: Arc<AtomicBool>,
+    /// How many holds there are.
+    held_off: Arc<AtomicUsize>,
 }
 
-/// Keeps the heater off until dropped. Only one may exist at a time.
+/// Keeps the heater off until this and every other hold is dropped.
 #[must_use]
-pub struct HeaterHold(Arc<AtomicBool>);
+pub struct HeaterHold(Arc<AtomicUsize>);
 
 impl Drop for HeaterHold {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::SeqCst);
+        self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -38,7 +39,7 @@ impl Heater {
         let mut lock = pin.lock().await;
 
         // Checked under the pin's lock, so it can't race with `hold_off`.
-        if self.held_off.load(Ordering::SeqCst) {
+        if self.held_off.load(Ordering::SeqCst) > 0 {
             return false;
         }
 
@@ -51,7 +52,7 @@ impl Heater {
     pub async fn hold_off(&self) -> HeaterHold {
         let mut lock = self.control.lock().await;
 
-        self.held_off.store(true, Ordering::SeqCst);
+        self.held_off.fetch_add(1, Ordering::SeqCst);
         lock.off();
 
         HeaterHold(self.held_off.clone())

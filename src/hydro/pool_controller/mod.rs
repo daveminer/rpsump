@@ -26,6 +26,7 @@ pub mod control;
 pub mod frame;
 pub mod keys;
 pub mod link;
+mod mode_watch;
 pub mod state;
 pub mod status;
 
@@ -50,13 +51,15 @@ impl PoolController {
 
         let (controls, keys) = if config.enabled && !config.read_only {
             let (keys_tx, keys) = mpsc::channel(1);
-            let controls = Controls::new(rx.clone(), keys_tx, heater, handle);
+            let controls = Controls::new(rx.clone(), keys_tx, heater.clone(), handle.clone());
             (Some(controls), Some(keys))
         } else {
             (None, None)
         };
 
         if config.enabled {
+            handle.spawn(mode_watch::run(rx.clone(), heater, controls.clone()));
+
             match config.port.clone() {
                 Some(port) => {
                     let reader = thread::Builder::new()

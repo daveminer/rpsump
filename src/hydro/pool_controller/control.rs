@@ -100,7 +100,7 @@ pub enum Step {
     Failed,
 }
 
-/// The latest mode change, running or finished.
+/// The latest mode change this app made or finished off.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ModeChange {
     pub target: TargetMode,
@@ -183,16 +183,7 @@ impl Controls {
             let filter_was_on = leds.is_lit(Led::Filter);
             let result = controls.change_mode(target, mode, filter_was_on).await;
 
-            match result {
-                Ok(()) => {
-                    tracing::info!("Switched to {target:?}.");
-                    controls.set_step(target, Step::Done, None);
-                }
-                Err(e) => {
-                    tracing::error!("Could not finish switching to {target:?}: {e}");
-                    controls.set_step(target, Step::Failed, Some(e));
-                }
-            }
+            controls.finish(target, result);
         });
 
         Ok(Outcome::Changed)
@@ -213,14 +204,55 @@ impl Controls {
         self.wait_for_valves(target.into()).await?;
 
         if filter_was_on {
-            self.set_step(target, Step::RestoringFilter, None);
-            match self.press_until(Key::Filter, Led::Filter, true).await {
-                Err(ControlError::NoReaction) => return Err(ControlError::FilterStayedOff),
-                other => other?,
-            };
+            self.turn_filter_on(target).await?;
         }
 
         Ok(())
+    }
+
+    async fn turn_filter_on(&self, target: TargetMode) -> Result<(), ControlError> {
+        self.set_step(target, Step::RestoringFilter, None);
+
+        match self.press_until(Key::Filter, Led::Filter, true).await {
+            Ok(_) => Ok(()),
+            Err(ControlError::NoReaction) => Err(ControlError::FilterStayedOff),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Whether a switch asked for through this app is still running.
+    pub(super) fn is_changing_mode(&self) -> bool {
+        self.mode_change()
+            .is_some_and(|change| !matches!(change.step, Step::Done | Step::Failed))
+    }
+
+    /// For when the spa's time ran out and the controller went back to pool by
+    /// itself: waits for the valves, then turns the filter on.
+    pub(super) async fn restore_filter(&self) {
+        // A light change may be finishing. A mode change can't have started: it
+        // is refused while the valves turn.
+        let _turn = self.busy.lock().await;
+        let target = TargetMode::Pool;
+        self.set_step(target, Step::ValvesTurning, None);
+
+        let result = match self.wait_for_valves(target.into()).await {
+            Ok(()) => self.turn_filter_on(target).await,
+            Err(e) => Err(e),
+        };
+        self.finish(target, result);
+    }
+
+    fn finish(&self, target: TargetMode, result: Result<(), ControlError>) {
+        match result {
+            Ok(()) => {
+                tracing::info!("Switched to {target:?}.");
+                self.set_step(target, Step::Done, None);
+            }
+            Err(e) => {
+                tracing::error!("Could not finish switching to {target:?}: {e}");
+                self.set_step(target, Step::Failed, Some(e));
+            }
+        }
     }
 
     /// The key cycles through the modes, so it can take more than one press
@@ -275,19 +307,6 @@ impl Controls {
             Some(_) => Err(ControlError::ChangedElsewhere),
             None => Err(ControlError::UnclearMode),
         }
-    }
-
-    /// When the valves have certainly finished after the last mode change,
-    /// whoever made it. `None` if no mode has been seen.
-    fn settles_at(&self) -> Option<Instant> {
-        let state = self.state.borrow();
-        let changed = state.mode_since?;
-        let shown = state
-            .filter_off_time
-            .filter(|r| r.at >= changed.at && r.value <= MAX_VALVE_TIME)
-            .map_or(Duration::ZERO, |r| r.value);
-
-        Some(changed.at + shown.max(VALVE_TIME) + VALVE_MARGIN)
     }
 
     /// Presses a toggle key until its LED is as wanted.
@@ -353,6 +372,11 @@ impl Controls {
         Ok(None)
     }
 
+    /// Separate, so the state isn't locked while the caller waits.
+    fn settles_at(&self) -> Option<Instant> {
+        settles_at(&self.state.borrow())
+    }
+
     fn leds(&self) -> Result<Reading<Leds>, Blocked> {
         self.state.borrow().usable_leds(now())
     }
@@ -377,8 +401,20 @@ impl Controls {
     }
 }
 
+/// When the valves have certainly finished after the last mode change, whoever
+/// made it. `None` if no mode has been seen.
+pub(super) fn settles_at(state: &PoolState) -> Option<Instant> {
+    let changed = state.mode_since?;
+    let shown = state
+        .filter_off_time
+        .filter(|r| r.at >= changed.at && r.value <= MAX_VALVE_TIME)
+        .map_or(Duration::ZERO, |r| r.value);
+
+    Some(changed.at + shown.max(VALVE_TIME) + VALVE_MARGIN)
+}
+
 /// Tokio's clock, so that tests can skip the waiting.
-fn now() -> Instant {
+pub(super) fn now() -> Instant {
     tokio::time::Instant::now().into_std()
 }
 

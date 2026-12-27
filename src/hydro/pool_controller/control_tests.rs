@@ -10,6 +10,7 @@ use crate::{
     config::HeaterConfig,
     hydro::pool_controller::{
         frame::Frame,
+        mode_watch,
         state::tests::{display_payload, led_payload},
     },
 };
@@ -41,6 +42,8 @@ struct Panel {
     valve_time: Duration,
     turning_until: Option<Instant>,
     filter_before: bool,
+    /// When the controller ends spa mode by itself.
+    spa_ends: Option<Instant>,
     silent: bool,
     fates: VecDeque<Fate>,
     presses: Vec<(Key, Instant)>,
@@ -60,6 +63,7 @@ impl Panel {
             valve_time: VALVE_TIME,
             turning_until: None,
             filter_before: false,
+            spa_ends: None,
             silent: false,
             fates: VecDeque::new(),
             presses: Vec::new(),
@@ -98,6 +102,10 @@ impl Panel {
             self.turning_until = None;
             self.filter = self.restores_filter && self.filter_before;
         }
+        if self.spa_ends.is_some_and(|at| now() >= at) {
+            self.spa_ends = None;
+            self.next_mode();
+        }
     }
 
     fn report(&self, state: &watch::Sender<PoolState>) {
@@ -117,6 +125,11 @@ impl Panel {
             let text = format!("Filter Off {}sec", self.valve_time.as_secs());
             frames.push(([1, 3], display_payload("Pool Only", &text)));
         }
+        if let Some(ends) = self.spa_ends {
+            let minutes = (ends - now()).as_secs() / 60;
+            let text = format!("{}:{:02} remaining", minutes / 60, minutes % 60);
+            frames.push(([1, 3], display_payload("Spa-CountDn", &text)));
+        }
 
         state.send_modify(|s| {
             for (kind, payload) in frames {
@@ -135,12 +148,16 @@ struct Sim {
 impl Sim {
     /// Starts the panel and waits until its mode counts as settled.
     async fn start(panel: Panel) -> Self {
-        let sim = Self::start_unsettled(panel);
+        Self::start_with(panel, true).await
+    }
+
+    async fn start_with(panel: Panel, can_control: bool) -> Self {
+        let sim = Self::start_unsettled(panel, can_control);
         tokio::time::sleep(Duration::from_secs(60)).await;
         sim
     }
 
-    fn start_unsettled(panel: Panel) -> Self {
+    fn start_unsettled(panel: Panel, can_control: bool) -> Self {
         let (tx, rx) = watch::channel(PoolState {
             connected: true,
             ..Default::default()
@@ -182,7 +199,12 @@ impl Sim {
             }
         });
 
-        let controls = Controls::new(rx, keys_tx, heater.clone(), Handle::current());
+        let controls = Controls::new(rx.clone(), keys_tx, heater.clone(), Handle::current());
+        tokio::spawn(mode_watch::run(
+            rx,
+            heater.clone(),
+            can_control.then(|| controls.clone()),
+        ));
         Self {
             controls,
             panel,
@@ -396,7 +418,7 @@ async fn waits_after_a_change_made_at_the_panel() {
 /// After a restart, a change may have been under way that we never saw start.
 #[tokio::test(start_paused = true)]
 async fn waits_after_first_contact() {
-    let sim = Sim::start_unsettled(Panel::new(PoolMode::Pool));
+    let sim = Sim::start_unsettled(Panel::new(PoolMode::Pool), true);
     let result = sim.controls.start_mode_change(TargetMode::Spa);
     assert_eq!(result, Err(ControlError::ValvesTurning));
 }
@@ -477,4 +499,104 @@ async fn switches_the_light_on_and_off() {
     assert_eq!(sim.controls.set_light(false).await, Ok(Outcome::Changed));
     assert!(!sim.panel().light);
     assert_eq!(sim.keys(), [Key::Lights, Key::Lights]);
+}
+
+/// A panel in spa mode whose time runs out `minutes` after the start.
+fn spa_ending_in(minutes: u64) -> Panel {
+    let mut panel = Panel::new(PoolMode::Spa);
+    panel.spa_ends = Some(now() + Duration::from_secs(minutes * 60));
+    panel
+}
+
+#[tokio::test(start_paused = true)]
+async fn finishes_the_job_when_spa_time_runs_out() {
+    let sim = Sim::start(spa_ending_in(10)).await;
+    let mut heater = sim.heater.clone();
+    assert!(heater.on().await);
+
+    tokio::time::sleep(Duration::from_secs(8 * 60)).await;
+    assert!(heater.is_on().await);
+    assert_eq!(sim.step(), None);
+
+    // 20 seconds after the end. The panel fails the test if Filter is pressed
+    // while the valves turn.
+    tokio::time::sleep(Duration::from_secs(80)).await;
+    assert_eq!(sim.panel().mode, PoolMode::Pool);
+    assert_eq!(sim.step(), Some(Step::ValvesTurning));
+    assert!(!heater.is_on().await);
+    assert!(!heater.on().await);
+    assert_eq!(sim.controls.set_light(true).await, Err(ControlError::Busy));
+
+    tokio::time::sleep(LONG).await;
+    assert_eq!(sim.step(), Some(Step::Done));
+    assert_eq!(sim.keys(), [Key::Filter]);
+    assert!(sim.panel().filter);
+    assert!(!heater.is_on().await);
+    assert!(heater.on().await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn retries_the_filter_when_spa_time_runs_out() {
+    let mut panel = spa_ending_in(10);
+    panel.fates = vec![Fate::Lost, Fate::NotSent].into();
+    let sim = Sim::start(panel).await;
+    tokio::time::sleep(LONG).await;
+
+    assert_eq!(sim.keys(), [Key::Filter]);
+    assert!(sim.panel().filter);
+}
+
+#[tokio::test(start_paused = true)]
+async fn leaves_the_filter_off_if_it_was_off_when_spa_time_ran_out() {
+    let mut panel = spa_ending_in(10);
+    panel.filter = false;
+    let sim = Sim::start(panel).await;
+    tokio::time::sleep(LONG).await;
+
+    assert_eq!(sim.panel().mode, PoolMode::Pool);
+    assert!(sim.keys().is_empty());
+}
+
+/// Someone at the remote may want the filter off; only the heater is ours.
+#[tokio::test(start_paused = true)]
+async fn only_stops_the_heater_for_a_change_made_elsewhere() {
+    let sim = Sim::start(spa_ending_in(60)).await;
+    let mut heater = sim.heater.clone();
+    assert!(heater.on().await);
+
+    {
+        let mut panel = sim.panel();
+        panel.spa_ends = None;
+        panel.next_mode();
+    }
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    assert!(!heater.is_on().await);
+    assert!(!heater.on().await);
+
+    tokio::time::sleep(LONG).await;
+    assert!(sim.keys().is_empty());
+    assert!(!sim.panel().filter);
+    assert!(heater.on().await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn read_only_still_stops_the_heater_when_spa_time_runs_out() {
+    let sim = Sim::start_with(spa_ending_in(10), false).await;
+    let mut heater = sim.heater.clone();
+    assert!(heater.on().await);
+    tokio::time::sleep(LONG).await;
+
+    assert_eq!(sim.panel().mode, PoolMode::Pool);
+    assert!(!heater.is_on().await);
+    assert!(sim.keys().is_empty());
+}
+
+/// First contact is not a change: a running heater is left alone.
+#[tokio::test(start_paused = true)]
+async fn first_contact_leaves_the_heater_on() {
+    let sim = Sim::start_unsettled(Panel::new(PoolMode::Spa), true);
+    let mut heater = sim.heater.clone();
+    assert!(heater.on().await);
+    tokio::time::sleep(LONG).await;
+    assert!(heater.is_on().await);
 }
