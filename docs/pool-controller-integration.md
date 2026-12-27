@@ -205,7 +205,7 @@ src/hydro/thermostat.rs   heat decision, no I/O; the task that applies it is not
 | `POOL_CONTROLLER_STALE_SECS` | `10` | Bus silence before state counts as stale |
 | `THERMOSTAT_ENABLED` | `false` | Off means `/heater` works exactly as today |
 | `THERMOSTAT_SPEEDS` | none | Pump speeds that give the heater enough flow; none listed means no heating. Here: `low,med,max`, adding `high` once its fault is fixed |
-| `THERMOSTAT_MAX_POOL_F` / `_MAX_SPA_F` | `90` / `100` | Highest target accepted; keep the spa limit about 2 °F below the heater's `StoP` |
+| `THERMOSTAT_MAX_POOL_F` / `_MAX_SPA_F` | `90` / `104` | Highest target accepted. Until the heater's `StoP` is raised, a spa target above 102 °F stops at about 102 °F |
 | `THERMOSTAT_MIN_AIR_F` | `50` | No heating below this air temperature |
 
 The `rpsump` service user also needs access to the port, usually through the `dialout`
@@ -229,16 +229,24 @@ heating, but `on` returns `409`, because it would bypass every check below.
 `POOL_SPA` cycles pool → spa → spillover (if enabled) → pool, so a blind retry could
 overshoot.
 
+**The filter keeps its state across a switch.** If it was on before, it must be on after.
+The Aqua Logic, as configured, leaves it off when going from spa to pool, so we turn it back
+on ourselves. This covers switches made through the Pi; switches at the panel or remote, and
+the spa countdown ending, keep the Aqua Logic's behaviour unless we decide otherwise.
+
 1. Require fresh state with Service and System Off both unlit. If already in the target
-   mode, finish.
-2. Stop heating: the thermostat opens the relay and holds it open until step 6.
+   mode, finish. Remember whether the Filter LED is on.
+2. Stop heating: the thermostat opens the relay and holds it open until step 7.
 3. Leave the pump's speed line alone. The Aqua Logic cuts pump power while valves turn.
 4. Press once and wait for the LEDs to change. If they don't, re-read the state before
    deciding whether to press again. Give up after a few tries and report an error.
-5. Wait for the valves to finish turning. The LEDs show the selected mode, not valve
-   position, so this is a measured delay.
-6. Wait for the Filter LED and for priming to finish. Leave the heater off until there is a
-   fresh temperature.
+5. Wait for the valves to finish turning. The Aqua Logic holds the filter off meanwhile so the
+   servos can rotate fully; the display shows "Filter Off 35sec" and the Filter LED goes out
+   (recorded 2026-12-26). Never press `FILTER` during this wait. The LEDs show the selected
+   mode, not valve position, so allow the full time plus a margin.
+6. If the filter was on in step 1 and is still off, press `FILTER` once and confirm by its LED.
+   It is a toggle, so re-read the LED before any retry. If it was off, leave it off.
+7. Wait for priming to finish. Leave the heater off until there is a fresh temperature.
 
 Phase 4 confirms step 3 by watching that the pump stops before the valves move.
 
@@ -292,11 +300,11 @@ From its manuals. On this unit, EC mode is on and `StoP` is 102 °F (checked 202
 
 | Behaviour | Effect on the design |
 |---|---|
-| In EC mode it still stops at its own maximum, shown after `StoP` | Backup limit. It must stay above the highest target, or the heater cuts out while the Pi still calls for heat. The 2 °F gap allows for the two sensors disagreeing |
+| In EC mode it still stops at its own maximum, shown after `StoP` | The owner wants spa targets up to 104 °F, so for now this limit, not the Pi, ends heating at about 102 °F while the Pi keeps calling for heat. `/pool/status` should say "at the heater's own limit" rather than look stuck. If `StoP` is raised to 104 °F, the two limits coincide and it is no longer a higher backup |
 | Waits 4 to 5 minutes before restarting | Show "waiting"; a closed relay doesn't mean heat yet |
 | Needs 25 to 30 GPM | Sets `THERMOSTAT_SPEEDS` |
 | Needs air above 45 to 50 °F; shuts down below about 42 °F | Sets `THERMOSTAT_MIN_AIR_F` |
-| Can be switched off at its keypad, ignoring the relay | The Pi can't detect this. Warn if the water doesn't warm after an hour of calling for heat |
+| Can be switched off at its keypad, ignoring the relay | The Pi can't detect this. Warn if the water doesn't warm after an hour of calling for heat, except when it is already near `StoP` |
 
 We found no required pump cooldown after heating, so the design has none.
 
