@@ -35,7 +35,7 @@ pub(in crate::hydro) struct Panel {
     spillover_enabled: bool,
     pub(in crate::hydro) filter: bool,
     light: bool,
-    aux: [bool; 2],
+    aux1: bool,
     display: [&'static str; 2],
     pub(in crate::hydro) service: bool,
     /// Whether the filter comes back by itself after the valves have turned.
@@ -59,7 +59,7 @@ impl Panel {
             spillover_enabled: false,
             filter: true,
             light: false,
-            aux: [false; 2],
+            aux1: false,
             display: ["", ""],
             service: false,
             restores_filter: false,
@@ -93,8 +93,7 @@ impl Panel {
         match key {
             Key::PoolSpa => self.next_mode(),
             Key::Lights => self.light = !self.light,
-            Key::Aux1 => self.aux[0] = !self.aux[0],
-            Key::Aux2 => self.aux[1] = !self.aux[1],
+            Key::Aux1 => self.aux1 = !self.aux1,
             Key::Menu | Key::Left | Key::Right | Key::Plus | Key::Minus => {}
             Key::Filter => {
                 // The thing the real sequence must never do.
@@ -126,8 +125,7 @@ impl Panel {
         }];
         leds.extend(self.filter.then_some(Led::Filter));
         leds.extend(self.light.then_some(Led::Lights));
-        leds.extend(self.aux[0].then_some(Led::Aux1));
-        leds.extend(self.aux[1].then_some(Led::Aux2));
+        leds.extend(self.aux1.then_some(Led::Aux1));
         leds.extend(self.service.then_some(Led::Service));
         let mut frames = vec![
             ([1, 2], led_payload(&leds, &[])),
@@ -640,7 +638,6 @@ async fn first_contact_leaves_the_heater_on() {
 #[rstest]
 #[case(Equipment::SpaLight, Key::Lights)]
 #[case(Equipment::PoolLight, Key::Aux1)]
-#[case(Equipment::Blower, Key::Aux2)]
 #[case(Equipment::Filter, Key::Filter)]
 #[tokio::test(start_paused = true)]
 async fn switches_each_piece_of_equipment(#[case] equipment: Equipment, #[case] key: Key) {
@@ -657,6 +654,19 @@ async fn switches_each_piece_of_equipment(#[case] equipment: Equipment, #[case] 
         Ok(Outcome::Changed)
     );
     assert_eq!(sim.keys(), [key, key]);
+}
+
+/// The web app hangs up after 15 seconds, and would never show the reason.
+#[tokio::test(start_paused = true)]
+async fn says_a_light_did_not_react_before_the_web_app_hangs_up() {
+    let mut panel = Panel::new(PoolMode::Pool);
+    panel.fates = vec![Fate::Lost; 100].into();
+    let sim = Sim::start(panel).await;
+
+    let started = now();
+    let result = sim.controls.set(Equipment::SpaLight, true).await;
+    assert_eq!(result, Err(ControlError::NoReaction));
+    assert!(now() - started < Duration::from_secs(14));
 }
 
 #[tokio::test(start_paused = true)]
