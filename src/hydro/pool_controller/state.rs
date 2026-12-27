@@ -1,12 +1,13 @@
 //! What the bus has told us so far. Pure; no I/O and no clock of its own.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
+use thiserror::Error;
 
 use super::frame::{Frame, FrameError};
 
-const KEEP_ALIVE: [u8; 2] = [0x01, 0x01];
+pub(super) const KEEP_ALIVE: [u8; 2] = [0x01, 0x01];
 const LEDS: [u8; 2] = [0x01, 0x02];
 const DISPLAY: [u8; 2] = [0x01, 0x03];
 
@@ -15,6 +16,9 @@ const LCD_CHARACTER: u8 = 0x7f;
 
 /// The degree sign in the controller's LCD character set (`0xdf` when blinking).
 const LCD_DEGREE: u8 = 0x5f;
+
+/// The panel repeats its LEDs about every 2 seconds.
+const LEDS_MAX_AGE: Duration = Duration::from_secs(10);
 
 /// Panel LEDs, by bit position in an LED frame.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
@@ -161,12 +165,43 @@ pub struct PoolState {
     pub connected: bool,
     pub last_frame: Option<Instant>,
     pub leds: Option<Reading<Leds>>,
+    /// The last clear mode, and when it was first seen. The first one heard
+    /// counts as new, since a change may have been under way before we listened.
+    pub mode_since: Option<Reading<PoolMode>>,
     pub display: Option<Reading<[String; 2]>>,
+    /// How long the display last said the filter stays off for the valves.
+    pub filter_off_time: Option<Reading<Duration>>,
+    /// How long the display last said spa mode will run.
+    pub spa_countdown: Option<Reading<Duration>>,
     pub temperatures: Temperatures,
     pub frames: FrameCounts,
 }
 
+/// Why no key may be pressed right now.
+#[derive(Clone, Copy, Debug, Error, PartialEq)]
+pub enum Blocked {
+    #[error("The pool controller isn't responding.")]
+    NoContact,
+    #[error("The pool controller is in Service or System Off mode.")]
+    LockedOut,
+}
+
 impl PoolState {
+    /// The current LEDs, if they are recent and nobody has locked the panel.
+    /// Service mode is how a technician keeps remotes off while working.
+    pub fn usable_leds(&self, now: Instant) -> Result<Reading<Leds>, Blocked> {
+        let leds = self
+            .leds
+            .filter(|r| self.connected && now.saturating_duration_since(r.at) <= LEDS_MAX_AGE)
+            .ok_or(Blocked::NoContact)?;
+
+        if leds.value.is_lit(Led::Service) || leds.value.is_lit(Led::SystemOff) {
+            return Err(Blocked::LockedOut);
+        }
+
+        Ok(leds)
+    }
+
     pub fn apply(&mut self, result: Result<Frame, FrameError>, now: Instant) {
         let frame = match result {
             Ok(frame) => frame,
@@ -188,11 +223,35 @@ impl PoolState {
             LEDS => {
                 if let Some(value) = Leds::parse(&frame.payload) {
                     self.leds = Some(Reading { value, at: now });
+
+                    if let Some(mode) = value.mode() {
+                        if self.mode_since.map(|m| m.value) != Some(mode) {
+                            self.mode_since = Some(Reading {
+                                value: mode,
+                                at: now,
+                            });
+                        }
+                    }
                 }
             }
             DISPLAY => self.apply_display(display_lines(&frame.payload), now),
             kind => tracing::debug!("Unhandled pool controller frame {kind:02x?}"),
         }
+    }
+
+    /// How much of the spa's time limit is left. `None` when not in spa mode or
+    /// the display hasn't said yet.
+    pub fn spa_time_left(&self, now: Instant) -> Option<Duration> {
+        let mode = self.mode_since.filter(|m| m.value == PoolMode::Spa)?;
+        self.countdown_left(mode.at, now)
+    }
+
+    /// The countdown as it stands at `now`, ignoring one shown before `since`,
+    /// which belongs to an earlier spa session.
+    pub fn countdown_left(&self, since: Instant, now: Instant) -> Option<Duration> {
+        let shown = self.spa_countdown.filter(|r| r.at >= since)?;
+        let age = now.saturating_duration_since(shown.at);
+        Some(shown.value.saturating_sub(age))
     }
 
     fn apply_display(&mut self, lines: [String; 2], now: Instant) {
@@ -204,6 +263,14 @@ impl PoolState {
                 TemperatureSource::Spa => self.temperatures.spa = reading,
                 TemperatureSource::Air => self.temperatures.air = reading,
             }
+        }
+
+        if let Some(value) = parse_filter_off_time(&lines) {
+            self.filter_off_time = Some(Reading { value, at: now });
+        }
+
+        if let Some(value) = parse_spa_countdown(&lines) {
+            self.spa_countdown = Some(Reading { value, at: now });
         }
 
         self.display = Some(Reading {
@@ -263,6 +330,32 @@ fn parse_temperature(lines: &[String; 2]) -> Option<(TemperatureSource, f32)> {
     let value = f32::from(value.parse::<i16>().ok()?);
 
     Some((source, if celsius { value * 1.8 + 32.0 } else { value }))
+}
+
+/// Reads `Filter Off 35sec`, shown while the valves turn.
+fn parse_filter_off_time(lines: &[String; 2]) -> Option<Duration> {
+    let text = lines.join(" ");
+    let (_, rest) = text.split_once("Filter Off")?;
+    let seconds = rest
+        .trim()
+        .strip_suffix("sec")?
+        .trim()
+        .parse::<u16>()
+        .ok()?;
+
+    Some(Duration::from_secs(seconds.into()))
+}
+
+/// Reads `Spa-CountDn 5:59 remaining`, in hours and minutes.
+fn parse_spa_countdown(lines: &[String; 2]) -> Option<Duration> {
+    let text = lines.join(" ");
+    let rest = text.trim().strip_prefix("Spa-CountDn")?;
+    let (hours, minutes) = rest.strip_suffix("remaining")?.trim().split_once(':')?;
+    let (hours, minutes) = (hours.parse::<u8>().ok()?, minutes.parse::<u8>().ok()?);
+
+    Some(Duration::from_secs(
+        (u64::from(hours) * 60 + u64::from(minutes)) * 60,
+    ))
 }
 
 #[cfg(test)]
@@ -450,6 +543,61 @@ pub(crate) mod tests {
         (state, displays)
     }
 
+    /// From spa to pool with the wireless remote, recorded 2026-12-26.
+    #[test]
+    fn reads_a_recording_of_a_switch() {
+        let (state, displays) = replay(include_bytes!("testdata/spa-to-pool.bin"));
+
+        assert!(displays.contains(&["Pool Only".into(), "Filter Off 35sec".into()]));
+        assert_eq!(
+            state.filter_off_time.map(|r| r.value),
+            Some(Duration::from_secs(35))
+        );
+        assert_eq!(state.mode_since.map(|r| r.value), Some(PoolMode::Pool));
+        // The controller does not turn the filter back on by itself.
+        assert_eq!(state.leds.unwrap().value.lit(), vec![Led::Pool]);
+    }
+
+    #[test]
+    fn counts_down_between_displays_within_one_session() {
+        let start = Instant::now();
+        let at = |secs| start + Duration::from_secs(secs);
+        let countdown = || frame(DISPLAY, display_payload("Spa-CountDn", "1:30 remaining"));
+        let mut state = PoolState::default();
+
+        state.apply(countdown(), at(0));
+        state.apply(frame(LEDS, led_payload(&[Led::Spa], &[])), at(10));
+        // Shown before this session started.
+        assert_eq!(state.spa_time_left(at(11)), None);
+
+        state.apply(countdown(), at(20));
+        let left = Duration::from_secs(90 * 60 - 40);
+        assert_eq!(state.spa_time_left(at(60)), Some(left));
+        assert_eq!(state.spa_time_left(at(100_000)), Some(Duration::ZERO));
+
+        state.apply(frame(LEDS, led_payload(&[Led::Pool], &[])), at(70));
+        assert_eq!(state.spa_time_left(at(71)), None);
+    }
+
+    #[test]
+    fn notes_when_the_mode_changed() {
+        let start = Instant::now();
+        let mut state = PoolState::default();
+        let mut apply = |leds: &[Led], secs| {
+            let at = start + Duration::from_secs(secs);
+            state.apply(frame(LEDS, led_payload(leds, &[])), at);
+            state
+                .mode_since
+                .map(|r| (r.value, (r.at - start).as_secs()))
+        };
+
+        assert_eq!(apply(&[Led::Filter], 0), None);
+        assert_eq!(apply(&[Led::Pool], 1), Some((PoolMode::Pool, 1)));
+        assert_eq!(apply(&[Led::Pool, Led::Spa], 2), Some((PoolMode::Pool, 1)));
+        assert_eq!(apply(&[Led::Pool], 3), Some((PoolMode::Pool, 1)));
+        assert_eq!(apply(&[Led::Spa], 4), Some((PoolMode::Spa, 4)));
+    }
+
     // Both recorded from the real controller on 2026-12-26.
     #[test]
     fn reads_a_recording_of_pool_mode() {
@@ -479,5 +627,7 @@ pub(crate) mod tests {
         assert_eq!(leds.mode(), Some(PoolMode::Spa));
         assert!(leds.blinking().is_empty());
         assert!(displays.contains(&["Spa-CountDn".into(), "5:59 remaining".into()]));
+        let left = state.spa_time_left(Instant::now()).unwrap();
+        assert_eq!(left.as_secs() / 60, 5 * 60 + 57);
     }
 }

@@ -2,9 +2,11 @@
 
 > **Status: the adapter is connected and phase 1 (listening) is done: the controller speaks
 > the expected protocol. Phase 2 decodes a recording of it correctly but has not run on the
-> Pi. The thermostat's decision logic is written but not connected to the heater relay.
-> Everything that transmits or controls anything is still design.**
-> Updated 2026-12-26 from photos of the main unit and the Pi's box. Items marked
+> Pi. Phases 3 and 4 (the light, pool/spa switching) are written and tested against a
+> simulated controller, but have never pressed a real button; they are off unless
+> `POOL_CONTROLLER_READ_ONLY=false`. The thermostat's decision logic is written but not
+> connected to the heater relay.**
+> Updated 2026-12-27 from photos of the main unit and the Pi's box. Items marked
 > **[confirm]** need a photo or an answer before the step that depends on them.
 
 ## Summary
@@ -98,7 +100,7 @@ connection is wired and doesn't use the base receiver, so it isn't affected.
 
 ### Still needed from the site
 
-1. The pump's label.
+1. The pump's manufacture date, from its label.
 2. The Aqua Logic's software revision (Diagnostics menu).
 
 ## Protocol
@@ -132,8 +134,9 @@ temperature and "Heat Pump / Manual Off". A few other types (`04 07`, `04 a0`, `
 `00 04`) appear rarely; we don't know them and ignore them.
 
 Spa mode, recorded the same day, reads just as cleanly: Spa and Filter LEDs, `Spa Temp`, and a
-"Spa-CountDn" page. The countdown starts at about 6 hours. We expect the controller to return
-to pool mode when it ends **[confirm]**; the thermostat would then use the pool target.
+"Spa-CountDn" page. Spa mode has a 6-hour limit (confirmed by the owner 2026-12-27), which this
+page counts down. We expect the controller to return to pool mode when it ends **[confirm]**;
+the thermostat would then use the pool target. The manuals don't describe this countdown.
 
 **We send keys as a remote panel (`00 03`), not a local one (`00 02`).** Service mode is how
 a technician locks out remote keypads while working. The Python library sends `00 02`, the
@@ -141,6 +144,11 @@ main unit's own panel, which may bypass that lockout. As a second layer, we refu
 transmit whenever the Service LED is on. We assume `00 03` uses the same payload as
 `00 02`; a real wired remote or the first light test will confirm it. `HEATER_1` exists
 only as a wireless key.
+
+The recordings include presses of the owner's wireless remote. Its pool/spa press was
+`00 83` with payload `01 40 00 00 00 40 00 00 00 00`, which confirms the `POOL_SPA` code
+(`40`). The panel's LEDs changed within 0.1 s, and one frame was enough. It also sends a
+frame with no key about every 20 seconds, probably to say it is there.
 
 Test vectors, computed from those rules:
 
@@ -172,10 +180,12 @@ AquaLogic ──RS-485── adapter ── bus thread ──► watch<PoolState
 src/hydro/pool_controller/
   frame.rs    byte stream <-> frames; pure, no I/O
   state.rs    LED bits and display text -> PoolState; pure
-  link.rs     SerialLink trait (read only for now) and its rppal::uart::Uart version
-  bus.rs      thread: read and publish state; later, send a key after a keep-alive
+  link.rs     SerialLink trait and its rppal::uart::Uart version
+  keys.rs     the three keys we may press, and their frames
+  bus.rs      thread: read and publish state, send a key after a keep-alive
   status.rs   the GET /pool/status response
-  mode.rs     pool/spa switching (not written)
+  control.rs  light and pool/spa switching
+  mode_watch.rs  heater off after any mode change; filter back on after the spa limit
 src/hydro/thermostat.rs   heat decision, no I/O; the task that applies it is not written
 ```
 
@@ -201,7 +211,7 @@ src/hydro/thermostat.rs   heat decision, no I/O; the task that applies it is not
 |---|---|---|
 | `POOL_CONTROLLER_ENABLED` | `false` | Off means today's behaviour exactly |
 | `POOL_CONTROLLER_PORT` | none | Use a stable `/dev/serial/by-id/...` path |
-| `POOL_CONTROLLER_READ_ONLY` | `true` | Listen, but never transmit. Arrives with phase 3; until then the code cannot transmit at all |
+| `POOL_CONTROLLER_READ_ONLY` | `true` | Listen, but never transmit. Only `false` turns on the controls |
 | `POOL_CONTROLLER_STALE_SECS` | `10` | Bus silence before state counts as stale |
 | `THERMOSTAT_ENABLED` | `false` | Off means `/heater` works exactly as today |
 | `THERMOSTAT_SPEEDS` | none | Pump speeds that give the heater enough flow; none listed means no heating. Here: `low,med,max`, adding `high` once its fault is fixed |
@@ -215,10 +225,14 @@ group.
 
 | Route | Purpose |
 |---|---|
-| `GET /pool/status` | Mode, temperatures with age, LEDs, display text, bus health. Mode and LEDs are `null` when the bus is stale |
-| `POST /pool/mode` | `{"mode": "pool" \| "spa" \| "spillover"}`; `202`, or `409` if a change is running |
-| `POST /pool/light` | `{"on": true}`; also our first transmit test |
+| `GET /pool/status` | Mode, temperatures with age, LEDs, display text, bus health. Mode and LEDs are `null` when the bus is stale. `canControl` says whether the routes below work; `spaMinutesLeft` is the time until the spa's limit; `modeChange` follows a switch (`selecting`, `valvesTurning`, `restoringFilter`, `done`, `failed`) |
+| `POST /pool/mode` | `{"mode": "pool" \| "spa"}`; `202` when started, `200` if already there. Spillover isn't offered: it is not enabled here, and looking for a missing mode would cycle the valves |
+| `POST /pool/light` | `{"on": true}`; `200` once the LED confirms it. Also our first transmit test |
 | `POST /pool/heat` | `{"enabled": true, "pool_f": 84, "spa_f": 100}`; `400` if a target is over its limit |
+
+Both `POST /pool/mode` and `/pool/light` return `409` when the change isn't possible now
+(read-only, another change running, Service mode, valves still turning) and `503` when the
+controller doesn't answer.
 
 `/pool_pump` and `/info` keep their current request and response formats. So does `/heater`,
 with one change when the thermostat is enabled: `off` still works at once and also disables
@@ -229,24 +243,44 @@ heating, but `on` returns `409`, because it would bypass every check below.
 `POOL_SPA` cycles pool → spa → spillover (if enabled) → pool, so a blind retry could
 overshoot.
 
+Spillover draws from the pool and returns to the spa, so the spa overflows into the pool. It
+is off by default in the Aqua Logic, and appears to be off here: in the recording, one press went straight
+from spa to pool, with no spillover in between. The code still copes if it is ever enabled.
+
 **The filter keeps its state across a switch.** If it was on before, it must be on after.
 The Aqua Logic, as configured, leaves it off when going from spa to pool, so we turn it back
-on ourselves. This covers switches made through the Pi; switches at the panel or remote, and
-the spa countdown ending, keep the Aqua Logic's behaviour unless we decide otherwise.
+on ourselves. This covers switches made through the Pi and the end of the spa's 6-hour limit.
+After a switch at the panel or remote the filter is left alone: someone may want it off.
+
+**Any mode change turns the heater off,** whoever made it, and keeps it off until the valves
+have finished. It is not turned back on. This works in read-only mode too, since the relay is
+ours. Otherwise the end of the spa limit would leave the heater running on the pool.
+
+A change from spa to pool counts as the limit running out when the countdown had 2 minutes or
+less left. If the controller does something else at the end, such as staying in spa mode with
+the filter off, nothing here reacts to it. Watch one countdown finish to be sure.
 
 1. Require fresh state with Service and System Off both unlit. If already in the target
    mode, finish. Remember whether the Filter LED is on.
-2. Stop heating: the thermostat opens the relay and holds it open until step 7.
+   Refuse for 45 seconds after any mode change, also after the first contact following a
+   restart: the filter may be off only because the valves are still turning.
+2. Stop heating: open the relay, and refuse to close it until the switch ends (`409` from
+   `/heater`). Until the thermostat exists, the heater is **not** turned back on.
 3. Leave the pump's speed line alone. The Aqua Logic cuts pump power while valves turn.
 4. Press once and wait for the LEDs to change. If they don't, re-read the state before
    deciding whether to press again. Give up after a few tries and report an error.
 5. Wait for the valves to finish turning. The Aqua Logic holds the filter off meanwhile so the
    servos can rotate fully; the display shows "Filter Off 35sec" and the Filter LED goes out
    (recorded 2026-12-26). Never press `FILTER` during this wait. The LEDs show the selected
-   mode, not valve position, so allow the full time plus a margin.
+   mode, not valve position, so allow the full time plus a margin:
+   45 seconds, or 10 more than the display says if that is longer.
 6. If the filter was on in step 1 and is still off, press `FILTER` once and confirm by its LED.
    It is a toggle, so re-read the LED before any retry. If it was off, leave it off.
 7. Wait for priming to finish. Leave the heater off until there is a fresh temperature.
+
+Steps 1 to 6 are built. If the mode changes elsewhere, Service mode starts, or contact is
+lost, the switch stops without pressing anything more and says so; the filter may then be
+off. Step 7 comes with the thermostat.
 
 Phase 4 confirms step 3 by watching that the pump stops before the valves move.
 
@@ -353,9 +387,10 @@ relay; the Pi controls its speed, with the pump in External Control Only mode.
   the last speed, so set one by hand after a deploy, crash or power cut. Saving and
   restoring it automatically was considered and declined.
 
-### The pump: Pentair SuperFlo VS
+### The pump: Sta-Rite SuperMax VS
 
-The control panel is branded Sta-Rite (a Pentair brand). `low` is its Speed 1, 1380 RPM, and
+Confirmed by the owner 2026-12-27. Sta-Rite is a Pentair brand, and the pump shares its manual
+with the SuperFlo VS and VST. `low` is its Speed 1, 1380 RPM, and
 is the lowest speed at which the heater runs without a flow error (tested in
 pool mode 2026-12-26; the owner expects the same in spa mode). A
 clogged filter lowers the flow at that speed, so the heater's own flow switch stays the backup.
@@ -377,8 +412,8 @@ Filter relay is a supported setup. From its manual:
   below spec, even though most speeds work. Fix: a 4-channel relay board that switches the
   pump's own 5 V output (red wire) to its inputs, set to trigger on a high signal. Never
   join that red wire to the Pi's 5 V supply.
-- **RS-485 is probably unavailable.** Pentair lists it only for SuperFlo **VST** and SuperMax
-  VS pumps made after 10/15/20. If the label says VST and it is newer, RS-485 control is
+- **RS-485 depends on the pump's age.** Pentair supports it for SuperFlo VST and SuperMax
+  VS pumps made after 10/15/20, so the date on the label decides. If it is newer, RS-485 control is
   possible, but on its own adapter: never join it to the Aqua Logic's bus.
 
 **Known fault: `high` acts like "off".** BCM 20 was held high for 12 seconds and read back
@@ -418,11 +453,21 @@ In the order I'd build them:
 | 0 | Remaining answers; find the `high` fault; add the pump relay board; fix the speed-change order in `PoolPump::on` | Every **[confirm]** is answered; all four speeds work |
 | 1 (done) | Connect; record raw bytes without transmitting | Keep-alive frames with valid checksums |
 | 2 | Parser, state, `GET /pool/status`, read-only | A day of readings matches the panel |
-| 3 | Transmit: pool light only | 50 of 50 commands end in the right state, with retries |
-| 4 | Pool/spa switching, someone watching the valves | 10 clean round trips |
+| 3 (built, not tried) | Transmit: pool light only | 50 of 50 commands end in the right state, with retries |
+| 4 (built, not tried) | Pool/spa switching, someone watching the valves | 10 clean round trips |
 | 5 | Pump coordination and freeze speed | Pump runs when Filter turns on by itself |
 | 6 | Thermostat, first logging its decisions without switching the relay | A day of sensible logged decisions; then each condition, and killing rpsump, shown to cut the heat |
 | 7 | Extras from the list above | Separate changes |
+
+**Before phase 3,** lower the adapter's delay to 1 ms, or most presses may be lost. As root, in
+`/etc/udev/rules.d/99-pool-controller.rules`, then replug the adapter:
+
+```
+ACTION=="add", SUBSYSTEM=="usb-serial", DRIVER=="ftdi_sio", ATTR{latency_timer}="1"
+```
+
+`cat /sys/bus/usb-serial/devices/ttyUSB0/latency_timer` should then say `1`. If presses don't
+register at all, the unproven assumption to check first is the `00 03` frame type.
 
 Phase 2 can start before the hardware is connected: the parser is tested with the vectors
 above, then with recordings from phase 1. Tests cover split reads, bad checksums, escaped
@@ -436,9 +481,12 @@ every 16 to 20.
 
 ## Open questions
 
-1. Does the pump's label say VS or VST, and when was it made?
-2. Is spillover used? Which timers are programmed on the Aqua Logic?
-3. How long is the cable run between the two boxes?
+1. When was the pump made? After 10/15/20 means RS-485 control is possible.
+2. Which timers are programmed on the Aqua Logic?
+
+Answered 2026-12-27: the pump is a SuperMax VS; spillover appears to be off (see "Switching
+pool and spa"); the cable run is 3 to 4 feet, far below the 500 ft limit, so it needs no
+termination resistor.
 
 ## Sources
 

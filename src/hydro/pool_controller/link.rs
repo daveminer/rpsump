@@ -5,7 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::Error;
+use anyhow::{ensure, Error};
 use rppal::uart::{Parity, Uart};
 
 const BAUD_RATE: u32 = 19_200;
@@ -13,11 +13,13 @@ const DATA_BITS: u8 = 8;
 const STOP_BITS: u8 = 2;
 const READ_TIMEOUT: Duration = Duration::from_millis(500);
 
-/// Deliberately has no way to write: this stage only listens.
 pub trait SerialLink {
     /// Waits briefly for data. `Ok(0)` means nothing arrived in time; an error
     /// means the port has to be reopened.
     fn read(&mut self, buffer: &mut [u8]) -> Result<usize, Error>;
+
+    /// Queues all of `bytes` for sending without waiting for them to go out.
+    fn write(&mut self, bytes: &[u8]) -> Result<(), Error>;
 }
 
 pub struct UartLink {
@@ -40,6 +42,14 @@ impl SerialLink for UartLink {
         check_disconnected(count, started.elapsed())?;
 
         Ok(count)
+    }
+
+    fn write(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        let count = self.uart.write(bytes)?;
+        // The rest can't follow later: the time to answer would have passed.
+        ensure!(count == bytes.len(), "only part of a key press was sent");
+
+        Ok(())
     }
 }
 

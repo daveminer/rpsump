@@ -23,6 +23,10 @@ impl ApiResponse {
         HttpResponse::BadRequest().json(Self { message })
     }
 
+    pub fn conflict(message: String) -> HttpResponse {
+        HttpResponse::Conflict().json(Self { message })
+    }
+
     pub fn internal_server_error() -> HttpResponse {
         HttpResponse::InternalServerError().json(Self {
             message: "Internal server error".to_string(),
@@ -37,6 +41,10 @@ impl ApiResponse {
 
     pub fn ok(message: String) -> HttpResponse {
         HttpResponse::Ok().json(Self { message })
+    }
+
+    pub fn service_unavailable(message: String) -> HttpResponse {
+        HttpResponse::ServiceUnavailable().json(Self { message })
     }
 
     pub fn unauthorized(message: String) -> HttpResponse {

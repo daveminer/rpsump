@@ -54,6 +54,8 @@ pub struct MailerConfig {
 pub struct PoolControllerConfig {
     pub enabled: bool,
     pub port: Option<String>,
+    /// Listen only. The default, so that control has to be asked for.
+    pub read_only: bool,
     /// How long the bus may be silent before its state counts as out of date.
     pub stale_secs: u64,
 }
@@ -212,6 +214,10 @@ impl Settings {
             port: env::var("POOL_CONTROLLER_PORT")
                 .ok()
                 .filter(|port| !port.is_empty()),
+            read_only: env::var("POOL_CONTROLLER_READ_ONLY")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(true),
             stale_secs: env::var("POOL_CONTROLLER_STALE_SECS")
                 .ok()
                 .and_then(|v| v.parse().ok())

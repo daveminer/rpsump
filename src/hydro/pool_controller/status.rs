@@ -4,12 +4,17 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
-use super::state::{FrameCounts, Led, PoolMode, PoolState, Reading};
+use super::{
+    control::{ModeChange, Step, TargetMode},
+    state::{FrameCounts, Led, PoolMode, PoolState, Reading},
+};
 
 #[derive(Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PoolStatus {
     pub enabled: bool,
+    /// False when the server is set to only listen.
+    pub can_control: bool,
     /// Whether the serial port is open.
     pub connected: bool,
     /// True when the bus has been silent too long, or was never heard.
@@ -18,6 +23,11 @@ pub struct PoolStatus {
     /// `null` while stale. So is everything in `panel`.
     pub mode: Option<PoolMode>,
     pub panel: Option<Panel>,
+    /// Until the controller ends spa mode by itself.
+    pub spa_minutes_left: Option<u64>,
+    /// The latest change this app made or finished off, such as turning the
+    /// filter back on when the spa's time ran out.
+    pub mode_change: Option<ModeChangeStatus>,
     pub temperatures: TemperatureStatus,
     pub frames: FrameCounts,
 }
@@ -29,6 +39,24 @@ pub struct Panel {
     pub lit: Vec<Led>,
     pub blinking: Vec<Led>,
     pub display: Option<[String; 2]>,
+}
+
+#[derive(Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModeChangeStatus {
+    pub target: TargetMode,
+    pub step: Step,
+    pub error: Option<String>,
+}
+
+impl From<ModeChange> for ModeChangeStatus {
+    fn from(change: ModeChange) -> Self {
+        Self {
+            target: change.target,
+            step: change.step,
+            error: change.error.map(|e| e.to_string()),
+        }
+    }
 }
 
 /// Always carries an age, because the last known temperature is still useful
@@ -49,6 +77,7 @@ pub struct Temperature {
 }
 
 impl PoolStatus {
+    /// What the bus says, without controls.
     pub fn new(enabled: bool, state: &PoolState, stale_after: Duration, now: Instant) -> Self {
         let age = |at: Instant| now.saturating_duration_since(at);
         let temperature = |reading: Option<Reading<f32>>| {
@@ -64,6 +93,8 @@ impl PoolStatus {
 
         Self {
             enabled,
+            can_control: false,
+            mode_change: None,
             connected: state.connected,
             stale,
             last_frame_age_secs: state.last_frame.map(|at| age(at).as_secs()),
@@ -74,6 +105,10 @@ impl PoolStatus {
                 blinking: r.value.blinking(),
                 display: state.display.as_ref().map(|d| d.value.clone()),
             }),
+            spa_minutes_left: state
+                .spa_time_left(now)
+                .filter(|_| !stale)
+                .map(|left| left.as_secs().div_ceil(60)),
             temperatures: TemperatureStatus {
                 pool: temperature(state.temperatures.pool),
                 spa: temperature(state.temperatures.spa),
@@ -124,6 +159,8 @@ mod tests {
             serde_json::to_value(status).unwrap(),
             json!({
                 "enabled": true,
+                "canControl": false,
+                "modeChange": null,
                 "connected": true,
                 "stale": false,
                 "lastFrameAgeSecs": 3,
@@ -134,6 +171,7 @@ mod tests {
                     "blinking": [],
                     "display": ["Pool Temp 84°F", ""],
                 },
+                "spaMinutesLeft": null,
                 "temperatures": {
                     "pool": { "fahrenheit": 84.0, "ageSecs": 3 },
                     "spa": null,
