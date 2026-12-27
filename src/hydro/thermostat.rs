@@ -281,7 +281,7 @@ fn fresh<T>(reading: Option<Reading<T>>, max_age: Duration, now: Instant) -> Opt
 
 #[cfg(test)]
 mod tests {
-    use rand::{rngs::StdRng, Rng, SeedableRng};
+    use rand::{rngs::StdRng, RngExt, SeedableRng};
     use rstest::rstest;
 
     use super::*;
@@ -580,17 +580,17 @@ mod tests {
             let mut unsafe_at = pool.now;
 
             for _ in 0..500 {
-                if rng.gen_bool(0.02) {
-                    match rng.gen_range(0..7) {
+                if rng.random_bool(0.02) {
+                    match rng.random_range(0..7) {
                         0 => pool.on = vec![Led::Pool],
                         1 => pool.on = vec![Led::Spa, Led::Filter],
                         2 => pool.on.push(Led::Service),
                         3 => pool.speed = PoolPumpSpeed::Low,
-                        4 => degrees = rng.gen_range(20..130),
-                        5 => air = rng.gen_range(40..60),
+                        4 => degrees = rng.random_range(20..130),
+                        5 => air = rng.random_range(40..60),
                         _ => pool.request.enabled = !pool.request.enabled,
                     }
-                } else if rng.gen_bool(0.05) {
+                } else if rng.random_bool(0.05) {
                     pool.on = vec![Led::Pool, Led::Filter];
                     pool.speed = PoolPumpSpeed::Med;
                     (degrees, air) = (80, 70);

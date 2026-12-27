@@ -271,7 +271,7 @@ mod tests {
 
     #[test]
     fn noise_never_panics() {
-        use rand::{rngs::StdRng, RngCore, SeedableRng};
+        use rand::{rngs::StdRng, Rng, SeedableRng};
 
         let mut noise = vec![0; 200_000];
         StdRng::seed_from_u64(7).fill_bytes(&mut noise);
