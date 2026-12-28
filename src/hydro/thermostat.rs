@@ -32,6 +32,14 @@ const FLOW_SETTLE: Duration = Duration::from_secs(3 * 60);
 /// The heat pump enforces its own restart delay; this avoids relying on it.
 const MIN_OFF: Duration = Duration::from_secs(5 * 60);
 
+/// Once started, heating runs at least this long, unless something is wrong. A
+/// reading that flickers around the target would otherwise switch the heater
+/// on for a few seconds at a time.
+const MIN_ON: Duration = Duration::from_secs(5 * 60);
+
+/// How far past the target the water may get while finishing `MIN_ON`.
+const MIN_ON_OVERSHOOT_F: f32 = 1.0;
+
 /// Temperatures appear only as the panel's display rotates through them.
 const TEMPERATURE_MAX_AGE: Duration = Duration::from_secs(5 * 60);
 
@@ -89,7 +97,8 @@ pub enum OffReason {
 #[derive(Debug)]
 pub struct Thermostat {
     config: ThermostatConfig,
-    heating: bool,
+    /// When the current heating began, or `None` while not heating.
+    heating_since: Option<Instant>,
     /// When heating last stopped. The heater's history before startup is
     /// unknown, so startup counts as a stop.
     stopped_at: Instant,
@@ -102,7 +111,7 @@ impl Thermostat {
     pub fn new(config: ThermostatConfig, now: Instant) -> Self {
         Self {
             config,
-            heating: false,
+            heating_since: None,
             stopped_at: now,
             flow: None,
             air_too_cold: false,
@@ -132,12 +141,11 @@ impl Thermostat {
 
         match result {
             Ok(()) => {
-                self.heating = true;
+                self.heating_since.get_or_insert(now);
                 Decision::Heat
             }
             Err(reason) => {
-                if self.heating {
-                    self.heating = false;
+                if self.heating_since.take().is_some() {
                     self.stopped_at = now;
                 }
                 Decision::Off(reason)
@@ -247,16 +255,20 @@ impl Thermostat {
         }
 
         // Between the two thresholds, carry on with whatever we were doing.
-        let wanted = if self.heating {
-            water < target
-        } else {
-            water <= target - START_BELOW_TARGET_F
+        let wanted = match self.heating_since {
+            Some(since) if now.saturating_duration_since(since) < MIN_ON => {
+                // Never past a limit, however short the run has been.
+                water < (target + MIN_ON_OVERSHOOT_F).min(limit).min(ABSOLUTE_MAX_F)
+            }
+            Some(_) => water < target,
+            None => water <= target - START_BELOW_TARGET_F,
         };
         if !wanted {
             return Err(OffReason::AtTarget);
         }
 
-        if !self.heating && now.saturating_duration_since(self.stopped_at) < MIN_OFF {
+        if self.heating_since.is_none() && now.saturating_duration_since(self.stopped_at) < MIN_OFF
+        {
             return Err(OffReason::RestartDelay);
         }
 
@@ -338,9 +350,17 @@ mod tests {
             }
         }
 
-        fn heating() -> Self {
+        /// Heating has just begun.
+        fn just_started() -> Self {
             let mut pool = Self::new();
             assert_eq!(pool.run(MIN_OFF), Decision::Heat);
+            pool
+        }
+
+        /// Heating, and past its minimum time.
+        fn heating() -> Self {
+            let mut pool = Self::just_started();
+            assert_eq!(pool.run(MIN_ON), Decision::Heat);
             pool
         }
 
@@ -391,7 +411,8 @@ mod tests {
         assert_eq!(pool.run(MIN_OFF - FLOW_SETTLE), Decision::Heat);
     }
 
-    /// Each of these stops the heater on the very next decision.
+    /// Each of these stops the heater on the very next decision, even
+    /// if it has only just started.
     #[rstest]
     #[case::disabled(|p: &mut Pool| p.request.enabled = false, OffReason::Disabled)]
     #[case::service(|p: &mut Pool| p.on.push(Led::Service), OffReason::ControllerLockedOut)]
@@ -411,11 +432,13 @@ mod tests {
     #[case::water_too_hot(|p: &mut Pool| p.water("Pool Temp 140°F"), OffReason::ImplausibleWaterTemperature)]
     #[case::water_too_cold(|p: &mut Pool| p.water("Pool Temp 0°F"), OffReason::ImplausibleWaterTemperature)]
     #[case::air_cold(|p: &mut Pool| p.air = Some("Air Temp 49°F".into()), OffReason::AirTooCold)]
-    #[case::at_target(|p: &mut Pool| p.water("Pool Temp 84°F"), OffReason::AtTarget)]
+    #[case::past_target(|p: &mut Pool| p.water("Pool Temp 85°F"), OffReason::AtTarget)]
+    #[case::target_lowered(|p: &mut Pool| p.request.pool_f = 75.0, OffReason::AtTarget)]
     fn stops_at_once(#[case] change: fn(&mut Pool), #[case] reason: OffReason) {
-        let mut pool = Pool::heating();
-        change(&mut pool);
-        assert_eq!(pool.tick(), off(reason));
+        for mut pool in [Pool::just_started(), Pool::heating()] {
+            change(&mut pool);
+            assert_eq!(pool.tick(), off(reason));
+        }
     }
 
     #[test]
@@ -494,6 +517,41 @@ mod tests {
         pool.water("Pool Temp 83°F");
         assert_eq!(pool.run(MIN_OFF - TICK), off(OffReason::RestartDelay));
         assert_eq!(pool.tick(), Decision::Heat);
+    }
+
+    /// Seen on the real spa on 2026-12-27: heat was called for 5 seconds.
+    #[test]
+    fn a_flickering_reading_does_not_cut_heating_short() {
+        let mut pool = Pool::new();
+        pool.water("Pool Temp 84°F");
+        assert_eq!(pool.run(MIN_OFF), off(OffReason::AtTarget));
+
+        pool.water("Pool Temp 83°F");
+        assert_eq!(pool.tick(), Decision::Heat);
+        pool.water("Pool Temp 84°F");
+        assert_eq!(pool.run(MIN_ON - TICK), Decision::Heat);
+        assert_eq!(pool.tick(), off(OffReason::AtTarget));
+    }
+
+    #[test]
+    fn the_minimum_time_never_heats_at_a_limit() {
+        // The target is the limit, so there is no room to overshoot.
+        let mut pool = Pool::just_started();
+        pool.request.pool_f = 90.0;
+        pool.water("Pool Temp 89°F");
+        assert_eq!(pool.tick(), Decision::Heat);
+        pool.water("Pool Temp 90°F");
+        assert_eq!(pool.tick(), off(OffReason::AtTarget));
+
+        // The absolute limit holds even if the configured one is higher.
+        let mut pool = Pool::new();
+        pool.thermostat.config.max_spa_f = 120.0;
+        pool.request.spa_f = 104.0;
+        pool.on = vec![Led::Spa, Led::Filter];
+        pool.water("Spa Temp 103°F");
+        assert_eq!(pool.run(MIN_OFF), Decision::Heat);
+        pool.water("Spa Temp 104°F");
+        assert_eq!(pool.tick(), off(OffReason::AtTarget));
     }
 
     #[test]
@@ -576,6 +634,7 @@ mod tests {
             let mut pool = Pool::new();
             let (mut degrees, mut air) = (80, 70);
             let mut was_heating = false;
+            let mut started_at = pool.now;
             let mut stopped_at = pool.now;
             let mut unsafe_at = pool.now;
 
@@ -586,6 +645,7 @@ mod tests {
                         1 => pool.on = vec![Led::Spa, Led::Filter],
                         2 => pool.on.push(Led::Service),
                         3 => pool.speed = PoolPumpSpeed::Low,
+                        4 if rng.random_bool(0.5) => degrees = rng.random_range(82..87),
                         4 => degrees = rng.random_range(20..130),
                         5 => air = rng.random_range(40..60),
                         _ => pool.request.enabled = !pool.request.enabled,
@@ -608,7 +668,14 @@ mod tests {
                 if heating {
                     heated += 1;
                     assert!(pool.request.enabled && flowing);
-                    assert!((33..84).contains(&degrees), "heated at {degrees}");
+                    if !was_heating {
+                        started_at = pool.now;
+                    }
+                    let finishing = degrees == 84 && pool.now - started_at < MIN_ON;
+                    assert!(
+                        (33..84).contains(&degrees) || finishing,
+                        "heated at {degrees}"
+                    );
                     assert!(air >= 50, "heated in {air} degree air");
                     assert!(pool.now - unsafe_at >= FLOW_SETTLE);
                     if !was_heating {
