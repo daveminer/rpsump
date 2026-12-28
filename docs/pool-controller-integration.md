@@ -342,8 +342,11 @@ In between, it stays as it is. It may be closed only while **all** of these are 
 - The air was reported in the last 5 minutes and is at least `THERMOSTAT_MIN_AIR_F`, with 2 °F of margin before heating resumes.
 
 If any of these stops being true, the relay opens at once. After opening, it stays open for
-at least 5 minutes; after closing, reaching the target or losing a condition is the only
-thing that opens it. `/pool/status` always gives the reason heating is off or waiting.
+at least 5 minutes. After closing, it stays closed for at least 5 minutes even if the water
+reaches the target, because a reading that flickers between two degrees otherwise calls for
+heat for seconds at a time (seen 2026-12-27). That minimum never carries heating to 1 °F
+past the target or to a limit, so a target set at its limit can still give short runs.
+`/pool/status` always gives the reason heating is off or waiting.
 
 Heating starts disabled after a restart, in line with the pump speed, which is also cleared.
 
@@ -415,7 +418,13 @@ Confirmed by the owner 2026-12-27. Sta-Rite is a Pentair brand, and the pump sha
 with the SuperFlo VS and VST. `low` is its Speed 1, 1380 RPM, and
 is the lowest speed at which the heater runs without a flow error (tested in
 pool mode 2026-12-26; the owner expects the same in spa mode). A
-clogged filter lowers the flow at that speed, so the heater's own flow switch stays the backup.
+clogged filter lowers the flow at that speed, so the heater's own protection stays the backup.
+That may be weak: Heat Siphon says some models sense water pressure, not flow. Its
+high-pressure (`Hi P`) trip also reacts to low flow.
+
+`med` is 1700 RPM or more (owner, 2026-12-27), which the pump's published curve puts at about
+30 GPM or more. That is an estimate for typical plumbing, not a measurement. The heater also
+ran on `med` for about 3 hours in spa mode that day without locking out.
 
 Keep the four GPIO speed lines. The Aqua Logic itself only does 1-speed or 2-speed pumps
 through relays. Pentair allows the pump's power to be on a 2-pole relay, so being on the
